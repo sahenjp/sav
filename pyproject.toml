@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jev-local"
+version = "0.1.0"
+description = "Ultra-fast local System-1 decision model (/v1/systemone: Noul, Choice, Score) based on Qwen3.5-0.8B"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "httpx>=0.27.0",
+    "numpy>=2.0.0",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.5.0",
+    "transformers>=4.57.0",
+    "accelerate>=1.1.0",
+    "safetensors>=0.4.5",
+    "sentencepiece>=0.2.0",
+]
+train = [
+    "peft>=0.14.0",
+    "datasets>=3.2.0",
+    "scikit-learn>=1.6.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+jev-serve = "jev.server:main"
+jev-eval = "eval.run_eval:main"
+
+[tool.setuptools.packages.find]
+include = ["jev*", "eval*", "data*", "train*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

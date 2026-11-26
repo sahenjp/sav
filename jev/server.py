@@ -1,0 +1,123 @@
+"""FastAPI serving layer for /v1/systemone."""
+
+from __future__ import annotations
+
+import argparse
+import time
+from collections.abc import Sequence
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from .engine.base import DecisionEngine
+from .schema import SystemOneRequest, SystemOneResponse
+
+
+def _percentile(values: list[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile / 100.0
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def create_app(engine: DecisionEngine) -> FastAPI:
+    app = FastAPI(title="jev /v1/systemone")
+    app.state.engine = engine
+    app.state.request_count = 0
+    app.state.error_count = 0
+    app.state.latencies_ms = []
+
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        started = time.perf_counter()
+        app.state.request_count += 1
+        try:
+            response = await call_next(request)
+        except Exception:
+            app.state.error_count += 1
+            app.state.latencies_ms.append((time.perf_counter() - started) * 1000.0)
+            raise
+        if response.status_code >= 400:
+            app.state.error_count += 1
+        app.state.latencies_ms.append((time.perf_counter() - started) * 1000.0)
+        return response
+
+    @app.post("/v1/systemone", response_model=SystemOneResponse)
+    async def systemone(request: SystemOneRequest) -> SystemOneResponse:
+        try:
+            return engine.decide(request)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "model": getattr(engine, "model_name_or_path", "jev-0.8b"),
+            "attention_mode": engine.attention_mode,
+            "backend": engine.backend,
+        }
+
+    @app.get("/v1/metrics")
+    async def metrics() -> dict[str, float | int]:
+        latencies = list(app.state.latencies_ms)
+        return {
+            "request_count": int(app.state.request_count),
+            "error_count": int(app.state.error_count),
+            "latency_p50_ms": _percentile(latencies, 50.0),
+            "latency_p95_ms": _percentile(latencies, 95.0),
+            "latency_mean_ms": sum(latencies) / len(latencies) if latencies else 0.0,
+        }
+
+    @app.exception_handler(ValueError)
+    async def value_error_handler(_request: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    return app
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Serve a Jev/Piccolo-compatible /v1/systemone API")
+    parser.add_argument("--backend", choices=["mock", "torch", "llamacpp"], default="mock")
+    parser.add_argument("--model", default="jev-0.8b")
+    parser.add_argument("--attention-mode", choices=["causal", "bidirectional_prompt"], default="causal")
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--dtype", default=None)
+    parser.add_argument("--llama-url", default="http://127.0.0.1:8081")
+    parser.add_argument("--tokenizer", default=None, help="HF tokenizer path for llamacpp backend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args(argv)
+
+    if args.backend == "mock":
+        from .engine.mock_engine import MockDecisionEngine
+
+        engine = MockDecisionEngine(attention_mode=args.attention_mode)
+    elif args.backend == "torch":
+        from .engine.torch_engine import TorchDecisionEngine
+
+        engine = TorchDecisionEngine(
+            args.model,
+            attention_mode=args.attention_mode,
+            device=args.device,
+            dtype=args.dtype,
+        )
+    else:
+        from pathlib import Path
+
+        from .engine.llamacpp_engine import LlamaCppDecisionEngine
+
+        tok_path = args.tokenizer or (args.model if Path(args.model).exists() else None)
+        engine = LlamaCppDecisionEngine(
+            args.llama_url,
+            tokenizer_path=tok_path,
+            attention_mode=args.attention_mode,
+        )
+
+    import uvicorn
+
+    uvicorn.run(create_app(engine), host=args.host, port=args.port)
