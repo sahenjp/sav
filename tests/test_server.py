@@ -116,3 +116,12 @@ def test_metrics_counts_errors():
     assert response.status_code == 422
     metrics = client.get("/v1/metrics").json()
     assert metrics["error_count"] >= 1
+
+
+def test_playground_webui_served_at_root():
+    client = client_with_engine()
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Jev-0.8B Local Playground" in response.text
+    assert "/v1/systemone" in response.text

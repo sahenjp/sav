@@ -7,10 +7,11 @@ import time
 from collections.abc import Sequence
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from .engine.base import DecisionEngine
 from .schema import SystemOneRequest, SystemOneResponse
+from .ui import PLAYGROUND_HTML
 
 
 def _percentile(values: list[float], percentile: float) -> float:
@@ -45,6 +46,10 @@ def create_app(engine: DecisionEngine) -> FastAPI:
             app.state.error_count += 1
         app.state.latencies_ms.append((time.perf_counter() - started) * 1000.0)
         return response
+
+    @app.get("/", response_class=HTMLResponse)
+    async def playground() -> HTMLResponse:
+        return HTMLResponse(content=PLAYGROUND_HTML)
 
     @app.post("/v1/systemone", response_model=SystemOneResponse)
     async def systemone(request: SystemOneRequest) -> SystemOneResponse:
