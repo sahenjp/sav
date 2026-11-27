@@ -87,11 +87,13 @@ def create_app(engine: DecisionEngine) -> FastAPI:
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Serve the Sav System-1 /v1/systemone API")
-    parser.add_argument("--backend", choices=["mock", "torch", "llamacpp"], default="mock")
+    parser.add_argument("--backend", choices=["mock", "torch", "llamacpp", "loop"], default="mock")
     parser.add_argument("--model", default="sav-0.8b")
     parser.add_argument("--attention-mode", choices=["causal", "bidirectional_prompt"], default="causal")
     parser.add_argument("--device", default=None)
     parser.add_argument("--dtype", default=None)
+    parser.add_argument("--num-loops", type=int, default=None, help="Override loop depth for loop backend")
+    parser.add_argument("--adaptive-threshold", type=float, default=None, help="Adaptive stopper threshold for loop backend")
     parser.add_argument("--llama-url", default="http://127.0.0.1:8081")
     parser.add_argument("--tokenizer", default=None, help="HF tokenizer path for llamacpp backend")
     parser.add_argument("--host", default="127.0.0.1")
@@ -110,6 +112,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             attention_mode=args.attention_mode,
             device=args.device,
             dtype=args.dtype,
+        )
+    elif args.backend == "loop":
+        from .engine.loop_engine import SavLoopDecisionEngine
+
+        engine = SavLoopDecisionEngine(
+            args.model,
+            attention_mode=args.attention_mode,
+            device=args.device,
+            dtype=args.dtype,
+            num_loops=args.num_loops,
+            adaptive_threshold=args.adaptive_threshold,
         )
     else:
         from pathlib import Path

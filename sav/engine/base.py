@@ -88,6 +88,21 @@ def logits_to_answer(
     raise ValueError(f"unsupported compiled row kind: {row.kind!r}")
 
 
+def option_count_bucket(kind: str, num_options: int) -> str:
+    """Group typed questions into calibration buckets by primitive and option count."""
+    if kind == "noul":
+        return "noul:2"
+    if kind == "score":
+        return "score:2-5" if num_options <= 5 else "score:6+"
+    if num_options <= 2:
+        return "choice:2"
+    if num_options <= 5:
+        return "choice:3-5"
+    if num_options <= 10:
+        return "choice:6-10"
+    return "choice:11+"
+
+
 class DecisionEngine(ABC):
     """Base class implementing the shared compile/infer/answer decision path."""
 
@@ -106,6 +121,7 @@ class DecisionEngine(ABC):
             raise ValueError(f"unsupported attention_mode: {attention_mode!r}")
         self.attention_mode = attention_mode
         self.default_temperatures = dict(type(self).default_temperatures)
+        self.bucket_temperatures: dict[str, float] = {}
         self.layout = DecisionLayout(
             tokenizer,
             max_row_tokens=max_row_tokens,
@@ -113,7 +129,7 @@ class DecisionEngine(ABC):
         )
 
     def load_calibration_if_present(self, model_dir: str) -> None:
-        """Load optional per-primitive temperature calibration from ``calibration.json``."""
+        """Load optional per-primitive and per-bucket temperature calibration from ``calibration.json``."""
         import json
         from pathlib import Path
 
@@ -128,6 +144,11 @@ class DecisionEngine(ABC):
                     val = temps.get(kind)
                     if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
                         self.default_temperatures[kind] = float(val)
+            btemps = payload.get("bucket_temperatures")
+            if isinstance(btemps, dict):
+                for bucket, val in btemps.items():
+                    if isinstance(val, (int, float)) and math.isfinite(float(val)) and float(val) > 0:
+                        self.bucket_temperatures[str(bucket)] = float(val)
         except Exception:  # noqa: BLE001 - optional calibration file must not break loading
             return
 
@@ -135,9 +156,13 @@ class DecisionEngine(ABC):
     def _candidate_logits(self, row: CompiledRow) -> Sequence[float]:
         """Return logits in exactly ``row.option_keys`` order."""
 
-    def temperature_for(self, req: SystemOneRequest, kind: str) -> float:
+    def temperature_for(self, req: SystemOneRequest, kind: str, num_options: int | None = None) -> float:
         if req.temperature is not None:
             return req.temperature
+        if num_options is not None and self.bucket_temperatures:
+            bucket = option_count_bucket(kind, num_options)
+            if bucket in self.bucket_temperatures:
+                return self.bucket_temperatures[bucket]
         return self.default_temperatures[kind]
 
     def decide(self, req: SystemOneRequest) -> SystemOneResponse:
@@ -149,7 +174,7 @@ class DecisionEngine(ABC):
             answers[row.question_id] = logits_to_answer(
                 row,
                 logits,
-                temperature=self.temperature_for(req, row.kind),
+                temperature=self.temperature_for(req, row.kind, len(row.option_keys)),
             )
 
         latency_ms = (time.perf_counter() - started) * 1000.0
