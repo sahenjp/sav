@@ -1,4 +1,4 @@
-"""Two-stage Jev-grade 0.8B LoRA + RLCD calibration trainer optimized for RTX 3070 (8GB) or cloud GPUs.
+"""Two-stage Sav-0.8B LoRA + RLCD calibration trainer optimized for RTX 3070 (8GB) or cloud GPUs.
 
 Stage 1: Balanced multi-slice SFT + soft-label KL + Brier + order-consistency KL + anti-overconfidence logit L2.
 Stage 2: RLCD calibration polish focused on ordinal `score`, benign hard negatives, soft-label, and JA/agent slices.
@@ -346,7 +346,7 @@ def _run_stage(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Two-stage Jev-0.8B v1 LoRA + RLCD trainer")
+    parser = argparse.ArgumentParser(description="Two-stage Sav-0.8B v1 LoRA + RLCD trainer")
     parser.add_argument("--train-dataset", required=True)
     parser.add_argument("--val-dataset", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -419,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     trainable_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_n = sum(p.numel() for p in model.parameters())
     print(
-        f"Jev-0.8B v1 on {device} ({dtype}) | LoRA r={args.lora_r} targets={len(target_modules)} "
+        f"Sav-0.8B v1 on {device} ({dtype}) | LoRA r={args.lora_r} targets={len(target_modules)} "
         f"| trainable={trainable_n/1e6:.2f}M / {total_n/1e6:.1f}M | grad_ckpt={args.gradient_checkpointing}",
         flush=True,
     )

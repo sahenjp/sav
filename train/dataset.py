@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from data.schema import DecisionSample, permute_choice_sample
-from jev.layout import DecisionLayout
-from jev.schema import SystemOneRequest
+from sav.layout import DecisionLayout
+from sav.schema import SystemOneRequest
 
 LOGGER = logging.getLogger(__name__)
 

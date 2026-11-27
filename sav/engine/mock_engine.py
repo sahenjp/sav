@@ -48,7 +48,7 @@ class MockDecisionEngine(DecisionEngine):
     def __init__(
         self,
         *,
-        seed: str = "jev-mock",
+        seed: str = "sav-mock",
         logit_callback: Callable[[CompiledRow], Sequence[float]] | None = None,
         attention_mode: str = "causal",
         max_row_tokens: int = 32768,

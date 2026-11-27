@@ -54,8 +54,8 @@ def _evaluate_merged(
     from fastapi.testclient import TestClient
 
     from eval.run_eval import run_eval_against_url as evaluate
-    from jev.engine.torch_engine import TorchDecisionEngine
-    from jev.server import create_app
+    from sav.engine.torch_engine import TorchDecisionEngine
+    from sav.server import create_app
 
     engine = TorchDecisionEngine(
         str(merged_path),

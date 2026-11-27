@@ -1,4 +1,4 @@
-"""Jev/Piccolo-compatible local System One decision API."""
+"""Sav: Local System One decision model API (/v1/systemone)."""
 
 from .schema import (
     ChoiceAnswer,

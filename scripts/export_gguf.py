@@ -16,8 +16,8 @@ import httpx
 from fastapi.testclient import TestClient
 
 from eval.run_eval import DEFAULT_DATASET, run_eval_against_url
-from jev.engine.llamacpp_engine import LlamaCppDecisionEngine
-from jev.server import create_app
+from sav.engine.llamacpp_engine import LlamaCppDecisionEngine
+from sav.server import create_app
 
 
 def _kl_divergence(p_ref: list[float], p_q: list[float], eps: float = 1e-12) -> float:
@@ -200,7 +200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Export GGUF and run quantization regression")
     parser.add_argument("--merged-dir", required=True, help="Merged HF checkpoint directory")
     parser.add_argument("--out-dir", default="var/gguf", help="Output directory for GGUF files")
-    parser.add_argument("--prefix", default="jev-0.8b-v0", help="GGUF filename prefix")
+    parser.add_argument("--prefix", default="sav-0.8b-v1", help="GGUF filename prefix")
     parser.add_argument(
         "--converter-dir",
         default="var/llama_cpp_converter",

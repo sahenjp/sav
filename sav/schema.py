@@ -136,7 +136,7 @@ QuestionSpec = Annotated[
 class SystemOneRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model: str = "jev-0.8b"
+    model: str = "sav-0.8b"
     state: Any
     questions: dict[str, QuestionSpec]
     layout: Literal["header", "decider"] = "header"

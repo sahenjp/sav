@@ -6,8 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 from fastapi.testclient import TestClient
 
-from jev.engine.mock_engine import MockDecisionEngine
-from jev.server import create_app
+from sav.engine.mock_engine import MockDecisionEngine
+from sav.server import create_app
 
 
 def client_with_engine(engine=None):
@@ -16,7 +16,7 @@ def client_with_engine(engine=None):
 
 def valid_payload():
     return {
-        "model": "jev-test",
+        "model": "sav-test",
         "state": {"text": "hello", "items": list(range(8))},
         "questions": {
             "correct": {"type": "noul", "instructions": "Is this correct?"},
@@ -41,7 +41,7 @@ def test_systemone_returns_all_answer_types():
     response = client.post("/v1/systemone", json=valid_payload())
     assert response.status_code == 200
     body = response.json()
-    assert body["model"] == "jev-test"
+    assert body["model"] == "sav-test"
     assert set(body["answers"]) == {"correct", "color", "quality"}
     assert body["answers"]["correct"]["type"] == "noul"
     assert set(body["answers"]["correct"]["probabilities"]) == {"no", "yes"}
@@ -75,7 +75,7 @@ def test_health_and_metrics():
     assert health.status_code == 200
     assert health.json() == {
         "status": "ok",
-        "model": "jev-0.8b",
+        "model": "sav-0.8b",
         "attention_mode": "causal",
         "backend": "mock",
     }
@@ -123,5 +123,5 @@ def test_playground_webui_served_at_root():
     response = client.get("/")
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
-    assert "Jev-0.8B Local Playground" in response.text
+    assert "Sav-0.8B Local Playground" in response.text
     assert "/v1/systemone" in response.text

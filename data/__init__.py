@@ -1,4 +1,4 @@
-"""Data schema utilities for jev."""
+"""Data schema utilities for Sav."""
 
 from data.schema import (
     SLICE_NAMES,

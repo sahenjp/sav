@@ -1,4 +1,4 @@
-"""Evaluate a jev /v1/systemone engine or endpoint on the official JevBench-231 public suite."""
+"""Evaluate a Sav /v1/systemone engine or endpoint on the official JevBench-231 public suite."""
 
 from __future__ import annotations
 
@@ -165,7 +165,7 @@ def run_jevbench(
     client: Any,
     *,
     public_dir: Path = DEFAULT_JEVBENCH_DIR,
-    model: str = "jev-0.8b",
+    model: str = "sav-0.8b",
     layout: str = "header",
     repeat_mode: str = "auto",
     limit: int | None = None,
@@ -280,8 +280,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.backend == "torch":
         from fastapi.testclient import TestClient
 
-        from jev.engine.torch_engine import TorchDecisionEngine
-        from jev.server import create_app
+        from sav.engine.torch_engine import TorchDecisionEngine
+        from sav.server import create_app
 
         engine = TorchDecisionEngine(
             args.model,

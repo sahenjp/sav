@@ -5,9 +5,9 @@ import math
 
 import pytest
 
-from jev.engine.base import DecisionEngine
-from jev.engine.mock_engine import MockDecisionEngine
-from jev.schema import SystemOneRequest
+from sav.engine.base import DecisionEngine
+from sav.engine.mock_engine import MockDecisionEngine
+from sav.schema import SystemOneRequest
 from scripts.export_gguf import compute_regression_vs_reference
 
 

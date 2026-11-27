@@ -26,7 +26,7 @@ def _percentile(values: list[float], percentile: float) -> float:
 
 
 def create_app(engine: DecisionEngine) -> FastAPI:
-    app = FastAPI(title="jev /v1/systemone")
+    app = FastAPI(title="Sav /v1/systemone")
     app.state.engine = engine
     app.state.request_count = 0
     app.state.error_count = 0
@@ -62,7 +62,7 @@ def create_app(engine: DecisionEngine) -> FastAPI:
     async def health() -> dict[str, str]:
         return {
             "status": "ok",
-            "model": getattr(engine, "model_name_or_path", "jev-0.8b"),
+            "model": getattr(engine, "model_name_or_path", "sav-0.8b"),
             "attention_mode": engine.attention_mode,
             "backend": engine.backend,
         }
@@ -86,9 +86,9 @@ def create_app(engine: DecisionEngine) -> FastAPI:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Serve a Jev/Piccolo-compatible /v1/systemone API")
+    parser = argparse.ArgumentParser(description="Serve the Sav System-1 /v1/systemone API")
     parser.add_argument("--backend", choices=["mock", "torch", "llamacpp"], default="mock")
-    parser.add_argument("--model", default="jev-0.8b")
+    parser.add_argument("--model", default="sav-0.8b")
     parser.add_argument("--attention-mode", choices=["causal", "bidirectional_prompt"], default="causal")
     parser.add_argument("--device", default=None)
     parser.add_argument("--dtype", default=None)

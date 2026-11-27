@@ -3,8 +3,8 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from eval.run_eval import DEFAULT_DATASET, run_eval_against_url
-from jev.engine.mock_engine import MockDecisionEngine
-from jev.server import create_app
+from sav.engine.mock_engine import MockDecisionEngine
+from sav.server import create_app
 
 
 def test_full_60_item_eval_against_real_fastapi_server():
@@ -13,7 +13,7 @@ def test_full_60_item_eval_against_real_fastapi_server():
     report = run_eval_against_url(
         base_url="http://testserver",
         dataset=DEFAULT_DATASET,
-        model="jev-0.8b-mock",
+        model="sav-0.8b-mock",
         check_order_flip=True,
         client=client,
     )

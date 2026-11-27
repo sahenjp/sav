@@ -25,7 +25,7 @@ NOUL_WITHOUT_INSTRUCTIONS = "Which answer fits the context?"
 READ_AGAIN = "\n\nRead the same input again before answering:\n"
 QUESTIONS_HEAD = "Questions that will be asked about the context:\n"
 QUESTIONS_ITEM = "- "
-SENTINEL = "@@JEVLAB_USER_CONTENT@@"
+SENTINEL = "@@SAV_USER_CONTENT@@"
 THINKING_BLOCKS = (
     ("<think>\n", "</think>\n\n"),
     ("<think>", "</think>\n\n"),

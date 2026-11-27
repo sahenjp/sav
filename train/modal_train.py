@@ -11,7 +11,7 @@ from typing import Any
 from data.schema import load_jsonl
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VOLUME = "jev-training-volume"
+DEFAULT_VOLUME = "sav-training-volume"
 GPU_ASSUMPTIONS = {
     "A100-80GB": {"tokens_per_second": 9000.0, "usd_per_hour": (3.40, 4.50)},
     "H100": {"tokens_per_second": 16000.0, "usd_per_hour": (4.80, 8.00)},
@@ -84,7 +84,7 @@ def build_modal_app(gpu: str = "A100-80GB", volume_name: str = DEFAULT_VOLUME) -
     except ImportError as exc:
         raise RuntimeError("Modal cloud execution requires the modal package") from exc
 
-    app = modal.App("jev-0.8b-train")
+    app = modal.App("sav-0.8b-train")
     volume = modal.Volume.from_name(volume_name, create_if_missing=True)
     image = (
         modal.Image.debian_slim(python_version="3.12")
@@ -100,7 +100,7 @@ def build_modal_app(gpu: str = "A100-80GB", volume_name: str = DEFAULT_VOLUME) -
             "fastapi>=0.115.0",
             "httpx>=0.27.0",
         )
-        .add_local_dir(PROJECT_ROOT, remote_path="/root/jev")
+        .add_local_dir(PROJECT_ROOT, remote_path="/root/sav")
     )
 
     @app.function(
@@ -113,7 +113,7 @@ def build_modal_app(gpu: str = "A100-80GB", volume_name: str = DEFAULT_VOLUME) -
     def train_remote(request: dict[str, Any]) -> dict[str, Any]:
         import sys
 
-        sys.path.insert(0, "/root/jev")
+        sys.path.insert(0, "/root/sav")
         from train.train_local import TrainConfig, train_local
 
         output_dir = Path(request["output_dir"])
@@ -152,7 +152,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run or cost-estimate Phase 3 Modal GPU training")
     parser.add_argument("--train-dataset", default="/vol/datasets/train.jsonl")
     parser.add_argument("--val-dataset", default=None)
-    parser.add_argument("--output-dir", default="/vol/checkpoints/jev-0.8b")
+    parser.add_argument("--output-dir", default="/vol/checkpoints/sav-0.8b")
     parser.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
     parser.add_argument("--gpu", choices=sorted(GPU_ASSUMPTIONS), default="A100-80GB")
     parser.add_argument("--volume-name", default=DEFAULT_VOLUME)

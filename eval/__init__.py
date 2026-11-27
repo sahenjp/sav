@@ -1,4 +1,4 @@
-"""Evaluation utilities for jev."""
+"""Evaluation utilities for Sav."""
 
 from eval.metrics import (
     binary_auroc,

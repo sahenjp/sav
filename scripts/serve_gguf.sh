@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GGUF_PATH="${1:-$ROOT_DIR/var/gguf_v1/jev-0.8b-v1-q8_0.gguf}"
-TOKENIZER_DIR="${2:-$ROOT_DIR/var/models/jev-0.8b-v1/merged}"
+GGUF_PATH="${1:-$ROOT_DIR/var/gguf_v1/sav-0.8b-v1-q8_0.gguf}"
+TOKENIZER_DIR="${2:-$ROOT_DIR/var/models/sav-0.8b-v1/merged}"
 LLAMA_PORT="${LLAMA_PORT:-8081}"
 API_PORT="${API_PORT:-8000}"
 NGL="${NGL:-99}"
@@ -35,7 +35,7 @@ for _ in $(seq 1 150); do
   sleep 0.1
 done
 
-exec "$ROOT_DIR/.venv/bin/jev-serve" \
+exec "$ROOT_DIR/.venv/bin/sav-serve" \
   --backend llamacpp \
   --llama-url "http://127.0.0.1:${LLAMA_PORT}" \
   --tokenizer "$TOKENIZER_DIR" \

@@ -1,4 +1,4 @@
-"""Self-contained Jev System-1 Playground WebUI served at GET /."""
+"""Self-contained Sav System-1 Playground WebUI served at GET /."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ PLAYGROUND_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2338bdf8'/><text x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='bold' font-size='13' fill='%2308101c'>JEV</text></svg>" />
-<title>Jev-0.8B Local Playground</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2338bdf8'/><text x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='bold' font-size='13' fill='%2308101c'>SAV</text></svg>" />
+<title>Sav-0.8B Local Playground</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -380,9 +380,9 @@ PLAYGROUND_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <div class="logo">JEV</div>
+    <div class="logo">SAV</div>
     <div>
-      <h1>Jev-0.8B Local Playground</h1>
+      <h1>Sav-0.8B Local Playground</h1>
       <small>Single-Forward Typed Decision Model (/v1/systemone)</small>
     </div>
   </div>
@@ -597,7 +597,7 @@ function buildPayload() {
     qMap[id] = spec;
   }
   return {
-    model: "jev-0.8b-v1",
+    model: "sav-0.8b-v1",
     state,
     questions: qMap,
     layout: document.getElementById("layoutSelect").value,

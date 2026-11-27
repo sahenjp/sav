@@ -432,7 +432,7 @@ def run_eval_against_url(
     base_url: str | None = DEFAULT_BASE_URL,
     dataset: str | Path = DEFAULT_DATASET,
     *,
-    model: str = "jev-0.8b",
+    model: str = "sav-0.8b",
     layout: str = "header",
     repeat_mode: str = "auto",
     check_order_flip: bool = False,
@@ -562,10 +562,10 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Evaluate a jev System-1 endpoint")
+    parser = argparse.ArgumentParser(description="Evaluate a Sav System-1 endpoint")
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET), help="Path to a DecisionSample JSONL dataset")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Base URL of the inference server")
-    parser.add_argument("--model", default="jev-0.8b", help="Model name sent in the request payload")
+    parser.add_argument("--model", default="sav-0.8b", help="Model name sent in the request payload")
     parser.add_argument("--layout", choices=("header", "decider"), default="header")
     parser.add_argument("--repeat-mode", choices=("auto", "never", "always"), default="auto")
     parser.add_argument("--check-order-flip", action="store_true", help="Also query choice items with reversed options")

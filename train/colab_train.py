@@ -1,4 +1,4 @@
-"""Colab A100/L4 full-parameter 0.8B Jev-grade SFT + RLCD calibration trainer.
+"""Colab A100/L4 full-parameter 0.8B Sav SFT + RLCD calibration trainer.
 
 Designed to run directly on a Colab GPU VM (`colab exec` / `colab run`) with:
 - Full-parameter BF16 training on the Qwen3.5-0.8B text decoder (vision tower frozen)
@@ -263,7 +263,7 @@ def run_stage(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Colab full-parameter 0.8B Jev trainer")
+    parser = argparse.ArgumentParser(description="Colab full-parameter 0.8B Sav trainer")
     parser.add_argument("--train-dataset", required=True)
     parser.add_argument("--val-dataset", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -291,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
-    print(f"Starting Colab Jev 0.8B full-parameter run on {device} ({dtype})", flush=True)
+    print(f"Starting Colab Sav 0.8B full-parameter run on {device} ({dtype})", flush=True)
     t0 = time.perf_counter()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)

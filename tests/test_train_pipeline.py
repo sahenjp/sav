@@ -10,8 +10,8 @@ import subprocess
 import pytest
 
 from data.schema import DecisionSample, save_jsonl
-from jev.layout import DecisionLayout
-from jev.schema import SystemOneRequest
+from sav.layout import DecisionLayout
+from sav.schema import SystemOneRequest
 from train.dataset import DecisionTrainDataset, sample_to_request
 
 
@@ -193,7 +193,7 @@ def test_train_local_tiny_qwen_cpu_lora_and_merged_checkpoint(tmp_path, monkeypa
     import peft
     import torch
 
-    from jev.engine.torch_engine import TorchDecisionEngine
+    from sav.engine.torch_engine import TorchDecisionEngine
     from train.train_local import TrainConfig, train_local
 
     base_dir = tmp_path / f"base-{attention_mode}"

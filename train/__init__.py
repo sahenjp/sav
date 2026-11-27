@@ -1,4 +1,4 @@
-"""Training utilities for jev."""
+"""Training utilities for Sav."""
 
 from train.loss import (
     candidate_decision_loss,
