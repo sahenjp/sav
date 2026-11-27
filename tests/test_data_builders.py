@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
-from data.build_dataset import build_dataset
+from data.build_dataset import _stratified_split, build_dataset
 from data.builders import hf_sources
+from data.builders.hard_reasoning import build_hard_reasoning_samples
 from data.builders.synthetic_slices import generate_synthetic_dataset, generate_synthetic_slices
 from data.schema import SLICE_NAMES, filter_benchmark_leakage, load_jsonl
 
@@ -20,6 +22,24 @@ def _dedupe_key(sample) -> str:
         sort_keys=True,
         default=str,
     )
+
+
+def test_hard_reasoning_split_keeps_repeated_scenarios_together():
+    samples = build_hard_reasoning_samples(count=2400, seed=7819)
+    train, val = _stratified_split(samples, val_ratio=0.1, seed=42)
+
+    def ambiguous_prompts(split):
+        return {
+            (re.sub(r"AT-\d+", "AT", row.state["scenario"]), row.question)
+            for row in split
+            if row.source == "hard_reasoning:ambiguous_trap"
+        }
+
+    train_prompts = ambiguous_prompts(train)
+    val_prompts = ambiguous_prompts(val)
+    assert train_prompts and val_prompts
+    assert train_prompts.isdisjoint(val_prompts)
+    assert len(train) + len(val) == len(samples)
 
 
 def test_synthetic_builder_covers_slices_types_balance_and_determinism():

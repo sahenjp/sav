@@ -8,7 +8,7 @@ Stages:
    (vision tower frozen) with candidate-logit CE + teacher KL + Brier + order-consistency KL +
    anti-overconfidence logit L2.
 3. Stage-2 RLCD calibration polish focused on ordinal ``score``, benign hard negatives, Japanese,
-   agent harness, safety/NSFW, plus a 25% general reasoning/routing anchor to prevent drift.
+   agent harness, safety/NSFW, and hard reasoning, with a general reasoning/routing anchor.
 4. Per-primitive temperature calibration on held-out ``val.jsonl`` written to ``calibration.json``.
 """
 
@@ -37,8 +37,13 @@ from transformers import (
 
 from data.schema import DecisionSample, load_jsonl, save_jsonl
 from sav.engine.torch_engine import TorchDecisionEngine
-from sav.schema import SystemOneRequest
-from train.dataset import CompiledTrainingExample, DecisionTrainDataset
+from sav.layout import render_question
+from train.dataset import (
+    CompiledTrainingExample,
+    DecisionTrainDataset,
+    hard_label_index,
+    sample_to_request,
+)
 from train.loss import candidate_decision_loss_torch, order_consistency_kl_torch
 from train.train_local import (
     VISION_NAME_MARKERS,
@@ -46,32 +51,6 @@ from train.train_local import (
     _set_use_cache_false,
     extract_decoder,
 )
-
-
-def _hard_label_index(sample: DecisionSample) -> int | None:
-    label = sample.hard_label
-    if label is None:
-        return None
-    if sample.type == "noul":
-        if isinstance(label, bool):
-            return int(label)
-        return 1 if str(label).strip().lower() in {"yes", "true", "1"} else 0
-    if isinstance(sample.criteria, dict):
-        keys = list(sample.criteria.keys())
-    elif isinstance(sample.criteria, list):
-        keys = [str(x) for x in sample.criteria]
-    else:
-        keys = []
-    if isinstance(label, int) and not isinstance(label, bool):
-        return label if 0 <= label < len(keys) else None
-    s = str(label)
-    if s in keys:
-        return keys.index(s)
-    if s.isdigit():
-        idx = int(s)
-        if 0 <= idx < len(keys):
-            return idx
-    return None
 
 
 def distill_with_teacher(
@@ -82,6 +61,8 @@ def distill_with_teacher(
     device: str,
     seed: int,
     out_path: Path,
+    max_row_tokens: int = 3584,
+    twice_max_tokens: int = 1536,
 ) -> tuple[list[DecisionSample], dict[str, Any]]:
     """Run single-forward bidirectional teacher scoring with agreement guard."""
 
@@ -92,8 +73,8 @@ def distill_with_teacher(
         attention_mode="bidirectional_prompt",
         device=device,
         dtype="bfloat16" if device.startswith("cuda") else "float32",
-        max_row_tokens=2048,
-        twice_max_tokens=1024,
+        max_row_tokens=max_row_tokens,
+        twice_max_tokens=twice_max_tokens,
     )
 
     # Prioritize samples without existing soft distributions, balanced across slices
@@ -110,7 +91,9 @@ def distill_with_teacher(
         rng.shuffle(idxs)
         chosen_idx.extend(idxs[:per_slice_cap])
         leftovers.extend(idxs[per_slice_cap:])
-    if len(chosen_idx) < max_distill and leftovers:
+    if len(chosen_idx) > max_distill:
+        chosen_idx = rng.sample(chosen_idx, max_distill)
+    elif len(chosen_idx) < max_distill and leftovers:
         rng.shuffle(leftovers)
         chosen_idx.extend(leftovers[: max_distill - len(chosen_idx)])
 
@@ -122,36 +105,18 @@ def distill_with_teacher(
 
     for n, idx in enumerate(chosen_idx, start=1):
         sample = enriched[idx]
-        q_spec: dict[str, Any] = {"type": sample.type, "instructions": sample.question}
-        if sample.criteria is not None:
-            q_spec["criteria"] = sample.criteria
-        if sample.values is not None and sample.type == "score":
-            q_spec["values"] = sample.values
         try:
-            req = SystemOneRequest(
-                model="teacher",
-                state=sample.state,
-                questions={"q": q_spec},
-                layout="header",
-                repeat_mode="auto",
-            )
-            resp = engine.decide(req)
-            ans = resp.answers["q"]
-            if sample.type == "noul":
-                probs = [float(ans.probabilities["no"]), float(ans.probabilities["yes"])]
-            elif isinstance(sample.criteria, dict):
-                probs = [float(ans.probabilities[k]) for k in sample.criteria]
-            elif isinstance(sample.criteria, list):
-                probs = [float(ans.probabilities[str(k)]) for k in sample.criteria]
-            else:
-                probs = [float(v) for v in ans.probabilities.values()]
+            req = sample_to_request(sample)
+            _, _, option_keys, _ = render_question(req.questions["q"])
+            hard_idx = hard_label_index(sample, option_keys)
+            ans = engine.decide(req).answers["q"]
+            probs = [float(ans.probabilities[key]) for key in option_keys]
             total = sum(probs)
             if total <= 0 or not all(math.isfinite(p) for p in probs):
                 skipped += 1
                 continue
             probs = [p / total for p in probs]
             attempted += 1
-            hard_idx = _hard_label_index(sample)
             pred_idx = int(np.argmax(probs))
             if hard_idx is None or pred_idx == hard_idx:
                 sample.target_dist = [round(p, 6) for p in probs]
@@ -161,7 +126,7 @@ def distill_with_teacher(
                 agreed += 1
             else:
                 disagreed += 1
-        except Exception:  # noqa: BLE001 - skip overflow/edge examples cleanly
+        except ValueError:  # Unrepresentable supervision or a row over the layout limit
             skipped += 1
 
         if n % 1000 == 0 or n == len(chosen_idx):
@@ -291,13 +256,19 @@ def _build_rlcd_polish_subset(samples: list[DecisionSample], seed: int) -> list[
         if (
             s.type == "score"
             or s.is_hard_negative
+            or s.source.startswith("hard_reasoning")
             or s.slice in {"ja_core", "agent_harness", "safety_malicious", "nsfw_moderation"}
         )
     ]
-    anchor = [s for s in samples if s.slice in {"general_reasoning_nli", "routing_workflow"}]
+    core_ids = {s.id for s in core}
+    anchor = [
+        s
+        for s in samples
+        if s.slice in {"general_reasoning_nli", "routing_workflow"} and s.id not in core_ids
+    ]
     rng.shuffle(core)
     rng.shuffle(anchor)
-    n_anchor = min(len(anchor), max(500, len(core) // 3))
+    n_anchor = min(len(anchor), max(1500, int(len(core) * 0.45)))
     combined = core + anchor[:n_anchor]
     rng.shuffle(combined)
     return combined
@@ -452,8 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr-sft", type=float, default=2.2e-5)
     parser.add_argument("--lr-rlcd", type=float, default=5e-6)
     parser.add_argument("--grad-accum", type=int, default=32)
-    parser.add_argument("--max-row-tokens", type=int, default=2048)
-    parser.add_argument("--twice-max-tokens", type=int, default=1024)
+    parser.add_argument("--max-row-tokens", type=int, default=3584)
+    parser.add_argument("--twice-max-tokens", type=int, default=1536)
+    parser.add_argument("--gradient-checkpointing", action="store_true", default=True)
+    parser.add_argument("--no-gradient-checkpointing", action="store_false", dest="gradient_checkpointing")
     parser.add_argument("--alpha-kl", type=float, default=0.45)
     parser.add_argument("--lambda-brier", type=float, default=0.45)
     parser.add_argument("--order-kl-weight", type=float, default=0.15)
@@ -486,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             seed=args.seed,
             out_path=distilled_path,
+            max_row_tokens=args.max_row_tokens,
+            twice_max_tokens=args.twice_max_tokens,
         )
 
     print(f"[train] Loading student {args.model} on {device} ({dtype})...", flush=True)
@@ -500,6 +475,11 @@ def main(argv: list[str] | None = None) -> int:
     decoder = extract_decoder(model)
     lm_head = model.get_output_embeddings()
     _set_use_cache_false(model, decoder)
+    if args.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            model.gradient_checkpointing_enable()
 
     trainable_n = 0
     total_n = 0

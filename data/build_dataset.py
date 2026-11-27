@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from data.builders.hard_reasoning import build_hard_reasoning_samples
 from data.builders.hf_sources import load_hf_sources
 from data.builders.synthetic_slices import generate_synthetic_dataset
 from data.schema import (
@@ -71,8 +72,16 @@ def _stratified_split(
         raise ValueError("val_ratio must be in the interval [0, 1)")
 
     groups: dict[tuple[str, str], list[DecisionSample]] = defaultdict(list)
+    ambiguous_cases: dict[tuple[str, str], dict[tuple[str, str], list[DecisionSample]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for sample in samples:
-        groups[(sample.slice, sample.type)].append(sample)
+        stratum = (sample.slice, sample.type)
+        if sample.source == "hard_reasoning:ambiguous_trap":
+            scenario = re.sub(r"AT-\d+", "AT", sample.state["scenario"])
+            ambiguous_cases[stratum][(scenario, sample.question)].append(sample)
+        else:
+            groups[stratum].append(sample)
 
     rng = random.Random(seed)
     train: list[DecisionSample] = []
@@ -87,6 +96,19 @@ def _stratified_split(
             val_count = min(val_count, len(group) - 1)
         val.extend(group[:val_count])
         train.extend(group[val_count:])
+
+    # Case serials vary between otherwise identical scenarios. Keep each such prompt together.
+    for stratum in sorted(ambiguous_cases):
+        cases = list(ambiguous_cases[stratum].values())
+        rng.shuffle(cases)
+        remaining = round(sum(map(len, cases)) * val_ratio)
+        train.extend(cases.pop())
+        for case in cases:
+            if len(case) <= remaining:
+                val.extend(case)
+                remaining -= len(case)
+            else:
+                train.extend(case)
 
     rng.shuffle(train)
     rng.shuffle(val)
@@ -287,6 +309,7 @@ def build_dataset(
     val_ratio: float = 0.1,
     seed: int = 42,
     jevbench_dir: str | Path | None = None,
+    hard_reasoning_samples: int = 0,
 ) -> dict[str, Any]:
     """Build train/validation JSONL files and return their manifest statistics."""
 
@@ -294,6 +317,8 @@ def build_dataset(
         raise ValueError("synthetic_per_slice must be positive")
     if hf_per_source <= 0:
         raise ValueError("hf_per_source must be positive")
+    if hard_reasoning_samples < 0:
+        raise ValueError("hard_reasoning_samples must be non-negative")
 
     eval_paths = _resolve_eval_paths(eval_benchmark, jevbench_dir=jevbench_dir)
     eval_samples = [
@@ -301,6 +326,10 @@ def build_dataset(
     ]
 
     samples = generate_synthetic_dataset(per_slice=synthetic_per_slice, seed=seed)
+    if hard_reasoning_samples > 0:
+        samples.extend(
+            build_hard_reasoning_samples(count=hard_reasoning_samples, seed=seed + 7777)
+        )
     hf_stats: dict[str, dict[str, Any]] = {}
     if include_hf:
         hf_samples, hf_stats = load_hf_sources(max_samples_per_source=hf_per_source, seed=seed)
@@ -335,6 +364,7 @@ def build_dataset(
         "seed": seed,
         "parameters": {
             "synthetic_per_slice": synthetic_per_slice,
+            "hard_reasoning_samples": hard_reasoning_samples,
             "include_hf": include_hf,
             "hf_per_source": hf_per_source,
             "val_ratio": val_ratio,
@@ -386,6 +416,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-benchmark", nargs="+", default=[DEFAULT_EVAL_BENCHMARK])
     parser.add_argument("--jevbench-dir", default=None)
     parser.add_argument("--synthetic-per-slice", type=int, default=400)
+    parser.add_argument("--hard-reasoning-samples", type=int, default=0)
     parser.add_argument("--include-hf", action="store_true")
     parser.add_argument("--hf-per-source", type=int, default=400)
     parser.add_argument("--val-ratio", type=float, default=0.1)
@@ -407,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         val_ratio=args.val_ratio,
         seed=args.seed,
         jevbench_dir=args.jevbench_dir,
+        hard_reasoning_samples=args.hard_reasoning_samples,
     )
     print(
         json.dumps(

@@ -6,13 +6,46 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import json
 import math
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from data.schema import DecisionSample, save_jsonl
+from data.schema import DecisionSample, load_jsonl, save_jsonl
 from sav.layout import DecisionLayout
 from sav.schema import SystemOneRequest
 from train.dataset import DecisionTrainDataset, sample_to_request
+
+
+def test_teacher_distillation_aligns_score_list_and_preserves_disagreement(tmp_path, monkeypatch):
+    from train import colab_distill_and_train as trainer
+
+    sample = DecisionSample(
+        id="score-list",
+        state="A concise answer.",
+        question="Rate its quality.",
+        type="score",
+        criteria=["poor", "adequate", "strong"],
+        hard_label=2,
+        slice="ja_core",
+    )
+    disagreeing = sample.model_copy(update={"id": "score-disagrees", "hard_label": 0})
+
+    def decide(_request):
+        answer = SimpleNamespace(probabilities={"2": 0.7, "0": 0.1, "1": 0.2})
+        return SimpleNamespace(answers={"q": answer})
+
+    engine = SimpleNamespace(decide=decide, close=lambda: None)
+    monkeypatch.setattr(trainer, "TorchDecisionEngine", lambda *args, **kwargs: engine)
+    output = tmp_path / "distilled.jsonl"
+    rows, stats = trainer.distill_with_teacher(
+        [sample, disagreeing], teacher_model="stub", max_distill=2,
+        device="cpu", seed=42, out_path=output,
+    )
+
+    assert [row.target_dist for row in rows] == [[0.1, 0.2, 0.7], None]
+    assert [row.hard_label for row in load_jsonl(output)] == [2, 0]
+    assert stats["agreed_soft_attached"] == stats["disagreed_kept_hard"] == 1
+    assert stats["skipped"] == 0
 
 
 def make_bytelevel_tokenizer():
