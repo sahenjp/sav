@@ -2,42 +2,100 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GGUF_PATH="${1:-$ROOT_DIR/var/gguf_v1/sav-0.8b-v1-q8_0.gguf}"
-TOKENIZER_DIR="${2:-$ROOT_DIR/var/models/sav-0.8b-v1/merged}"
+V2_GGUF_PATH="$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-q8_0.gguf"
+V2_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
+V1_GGUF_PATH="$ROOT_DIR/var/gguf_v1/sav-0.8b-v1-q8_0.gguf"
+V1_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v1/merged"
+
+if [[ -f "$V2_GGUF_PATH" && -d "$V2_TOKENIZER_DIR" ]]; then
+  DEFAULT_GGUF_PATH="$V2_GGUF_PATH"
+  DEFAULT_TOKENIZER_DIR="$V2_TOKENIZER_DIR"
+else
+  DEFAULT_GGUF_PATH="$V1_GGUF_PATH"
+  DEFAULT_TOKENIZER_DIR="$V1_TOKENIZER_DIR"
+fi
+
+GGUF_PATH="$DEFAULT_GGUF_PATH"
+TOKENIZER_DIR="$DEFAULT_TOKENIZER_DIR"
+if [[ $# -ge 1 ]]; then
+  GGUF_PATH="$1"
+fi
+if [[ $# -ge 2 ]]; then
+  TOKENIZER_DIR="$2"
+fi
 LLAMA_PORT="${LLAMA_PORT:-8081}"
 API_PORT="${API_PORT:-8000}"
 NGL="${NGL:-99}"
+CTX_SIZE="${CTX_SIZE:-8192}"
 
 if [[ ! -f "$GGUF_PATH" ]]; then
   echo "GGUF file not found: $GGUF_PATH" >&2
   exit 1
 fi
+if [[ ! -d "$TOKENIZER_DIR" ]]; then
+  echo "Tokenizer directory not found: $TOKENIZER_DIR" >&2
+  exit 1
+fi
+
+SERVE_PID=""
+LLAMA_PID=""
+
+cleanup() {
+  trap - EXIT
+  trap '' INT TERM
+  if [[ -n "$SERVE_PID" ]]; then
+    kill "$SERVE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$LLAMA_PID" ]]; then
+    kill "$LLAMA_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$SERVE_PID" ]]; then
+    wait "$SERVE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$LLAMA_PID" ]]; then
+    wait "$LLAMA_PID" 2>/dev/null || true
+  fi
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 llama-server \
   -m "$GGUF_PATH" \
   --host 127.0.0.1 \
   --port "$LLAMA_PORT" \
   -ngl "$NGL" \
-  -c 4096 \
+  -c "$CTX_SIZE" \
   -fa on \
   --log-disable &
 LLAMA_PID=$!
 
-cleanup() {
-  kill "$LLAMA_PID" 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
-
+READY=0
 for _ in $(seq 1 150); do
+  if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+    echo "llama-server exited before becoming healthy" >&2
+    exit 1
+  fi
   if curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null 2>&1; then
+    READY=1
     break
   fi
   sleep 0.1
 done
 
-exec "$ROOT_DIR/.venv/bin/sav-serve" \
+if [[ "$READY" -ne 1 ]]; then
+  echo "llama-server did not become healthy within 15s" >&2
+  exit 1
+fi
+
+"$ROOT_DIR/.venv/bin/sav-serve" \
   --backend llamacpp \
   --llama-url "http://127.0.0.1:${LLAMA_PORT}" \
   --tokenizer "$TOKENIZER_DIR" \
   --host 127.0.0.1 \
-  --port "$API_PORT"
+  --port "$API_PORT" &
+SERVE_PID=$!
+
+SERVE_STATUS=0
+wait "$SERVE_PID" || SERVE_STATUS=$?
+exit "$SERVE_STATUS"

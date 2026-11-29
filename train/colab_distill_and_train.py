@@ -27,7 +27,6 @@ from typing import Any
 import numpy as np
 import torch
 from scipy.optimize import minimize_scalar
-from torch.utils.data import DataLoader
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -53,6 +52,82 @@ from train.train_local import (
 )
 
 
+def _save_jsonl_atomic(path: Path, samples: list[DecisionSample]) -> None:
+    """Write JSONL through a temporary sibling file before atomically replacing the target."""
+
+    tmp_path = path.with_name(path.name + ".tmp")
+    save_jsonl(tmp_path, samples)
+    tmp_path.replace(path)
+
+
+def _select_distill_indices(
+    samples: list[DecisionSample], max_distill: int, seed: int
+) -> list[int]:
+    """Prioritize hard-reasoning rows, then round-robin the remaining slices."""
+
+    eligible_idx = [i for i, sample in enumerate(samples) if sample.target_dist is None]
+    rng = random.Random(seed)
+    hard_indices = [
+        i for i in eligible_idx if samples[i].source.startswith("hard_reasoning")
+    ]
+    rng.shuffle(hard_indices)
+    chosen_idx = hard_indices[:max_distill]
+    if len(chosen_idx) >= max_distill:
+        return chosen_idx
+
+    hard_set = set(hard_indices)
+    by_slice: dict[str, list[int]] = defaultdict(list)
+    for idx in eligible_idx:
+        if idx not in hard_set:
+            by_slice[samples[idx].slice].append(idx)
+    for indices in by_slice.values():
+        rng.shuffle(indices)
+
+    while len(chosen_idx) < max_distill:
+        progressed = False
+        for slice_name in sorted(by_slice):
+            indices = by_slice[slice_name]
+            if not indices:
+                continue
+            chosen_idx.append(indices.pop(0))
+            progressed = True
+            if len(chosen_idx) >= max_distill:
+                break
+        if not progressed:
+            break
+    return chosen_idx
+
+
+def _deterministic_balanced_subset(
+    samples: list[DecisionSample], max_count: int, seed: int
+) -> list[DecisionSample]:
+    """Take a deterministic slice-balanced subset for small pilot runs."""
+
+    if max_count <= 0 or len(samples) <= max_count:
+        return list(samples)
+    rng = random.Random(seed)
+    by_slice: dict[str, list[int]] = defaultdict(list)
+    for index, sample in enumerate(samples):
+        by_slice[sample.slice].append(index)
+    for indices in by_slice.values():
+        rng.shuffle(indices)
+
+    chosen: list[int] = []
+    while len(chosen) < max_count:
+        progressed = False
+        for slice_name in sorted(by_slice):
+            indices = by_slice[slice_name]
+            if not indices:
+                continue
+            chosen.append(indices.pop(0))
+            progressed = True
+            if len(chosen) >= max_count:
+                break
+        if not progressed:
+            break
+    return [samples[index] for index in chosen]
+
+
 def distill_with_teacher(
     samples: list[DecisionSample],
     *,
@@ -63,9 +138,12 @@ def distill_with_teacher(
     out_path: Path,
     max_row_tokens: int = 3584,
     twice_max_tokens: int = 1536,
+    checkpoint_every: int = 2000,
 ) -> tuple[list[DecisionSample], dict[str, Any]]:
     """Run single-forward bidirectional teacher scoring with agreement guard."""
 
+    if checkpoint_every < 1:
+        raise ValueError("checkpoint_every must be positive")
     t0 = time.perf_counter()
     print(f"[distill] Loading teacher {teacher_model} on {device} (bidirectional_prompt)...", flush=True)
     engine = TorchDecisionEngine(
@@ -77,25 +155,7 @@ def distill_with_teacher(
         twice_max_tokens=twice_max_tokens,
     )
 
-    # Prioritize samples without existing soft distributions, balanced across slices
-    eligible_idx = [i for i, s in enumerate(samples) if s.target_dist is None]
-    rng = random.Random(seed)
-    by_slice: dict[str, list[int]] = defaultdict(list)
-    for idx in eligible_idx:
-        by_slice[samples[idx].slice].append(idx)
-    chosen_idx: list[int] = []
-    per_slice_cap = max(1, max_distill // max(1, len(by_slice)))
-    leftovers: list[int] = []
-    for sl in sorted(by_slice):
-        idxs = list(by_slice[sl])
-        rng.shuffle(idxs)
-        chosen_idx.extend(idxs[:per_slice_cap])
-        leftovers.extend(idxs[per_slice_cap:])
-    if len(chosen_idx) > max_distill:
-        chosen_idx = rng.sample(chosen_idx, max_distill)
-    elif len(chosen_idx) < max_distill and leftovers:
-        rng.shuffle(leftovers)
-        chosen_idx.extend(leftovers[: max_distill - len(chosen_idx)])
+    chosen_idx = _select_distill_indices(samples, max_distill, seed)
 
     enriched = [s.model_copy(deep=True) for s in samples]
     attempted = 0
@@ -103,47 +163,51 @@ def distill_with_teacher(
     disagreed = 0
     skipped = 0
 
-    for n, idx in enumerate(chosen_idx, start=1):
-        sample = enriched[idx]
-        try:
-            req = sample_to_request(sample)
-            _, _, option_keys, _ = render_question(req.questions["q"])
-            hard_idx = hard_label_index(sample, option_keys)
-            ans = engine.decide(req).answers["q"]
-            probs = [float(ans.probabilities[key]) for key in option_keys]
-            total = sum(probs)
-            if total <= 0 or not all(math.isfinite(p) for p in probs):
+    try:
+        for n, idx in enumerate(chosen_idx, start=1):
+            sample = enriched[idx]
+            try:
+                req = sample_to_request(sample)
+                _, _, option_keys, _ = render_question(req.questions["q"])
+                hard_idx = hard_label_index(sample, option_keys)
+                ans = engine.decide(req).answers["q"]
+                probs = [float(ans.probabilities[key]) for key in option_keys]
+                total = sum(probs)
+                if total <= 0 or not all(math.isfinite(p) for p in probs):
+                    skipped += 1
+                else:
+                    probs = [p / total for p in probs]
+                    attempted += 1
+                    pred_idx = int(np.argmax(probs))
+                    if hard_idx is None or pred_idx == hard_idx:
+                        sample.target_dist = [round(p, 6) for p in probs]
+                        # Ensure exact sum == 1.0
+                        diff = 1.0 - sum(sample.target_dist)
+                        sample.target_dist[pred_idx] = round(sample.target_dist[pred_idx] + diff, 6)
+                        agreed += 1
+                    else:
+                        disagreed += 1
+            except ValueError:  # Unrepresentable supervision or a row over the layout limit
                 skipped += 1
-                continue
-            probs = [p / total for p in probs]
-            attempted += 1
-            pred_idx = int(np.argmax(probs))
-            if hard_idx is None or pred_idx == hard_idx:
-                sample.target_dist = [round(p, 6) for p in probs]
-                # Ensure exact sum == 1.0
-                diff = 1.0 - sum(sample.target_dist)
-                sample.target_dist[pred_idx] = round(sample.target_dist[pred_idx] + diff, 6)
-                agreed += 1
-            else:
-                disagreed += 1
-        except ValueError:  # Unrepresentable supervision or a row over the layout limit
-            skipped += 1
 
-        if n % 1000 == 0 or n == len(chosen_idx):
-            elapsed = time.perf_counter() - t0
-            print(
-                f"[distill] {n}/{len(chosen_idx)} ({n/max(elapsed,1e-6):.1f} ex/s) "
-                f"agreed={agreed} disagreed={disagreed} skipped={skipped}",
-                flush=True,
-            )
+            if n % checkpoint_every == 0:
+                _save_jsonl_atomic(out_path, enriched)
 
-    engine.close()
+            if n % 1000 == 0 or n == len(chosen_idx):
+                elapsed = time.perf_counter() - t0
+                print(
+                    f"[distill] {n}/{len(chosen_idx)} ({n/max(elapsed,1e-6):.1f} ex/s) "
+                    f"agreed={agreed} disagreed={disagreed} skipped={skipped}",
+                    flush=True,
+                )
+    finally:
+        engine.close()
     del engine
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    save_jsonl(out_path, enriched)
+    _save_jsonl_atomic(out_path, enriched)
     stats = {
         "teacher_model": teacher_model,
         "requested": len(chosen_idx),
@@ -158,6 +222,30 @@ def distill_with_teacher(
     return enriched, stats
 
 
+def _last_hidden_state(outputs: Any) -> torch.Tensor:
+    hidden = getattr(outputs, "last_hidden_state", None)
+    if hidden is not None:
+        return hidden
+    if isinstance(outputs, (tuple, list)) and outputs:
+        return outputs[0]
+    raise RuntimeError("decoder output did not contain last_hidden_state")
+
+
+def _valid_pad_token_id(candidates: list[Any], vocab_size: int) -> int:
+    """Choose a filler token that is guaranteed to be inside the embedding matrix."""
+
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            token_id = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= token_id < vocab_size:
+            return token_id
+    return 0
+
+
 def _forward_candidate_logits(
     decoder: Any,
     lm_head: Any,
@@ -167,11 +255,144 @@ def _forward_candidate_logits(
 ) -> torch.Tensor:
     ids = torch.tensor([input_ids], dtype=torch.long, device=device)
     outputs = decoder(input_ids=ids, attention_mask=None, use_cache=False)
-    hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
+    hidden = _last_hidden_state(outputs)
     final_state = hidden[0, -1].float()
     cands = torch.tensor(candidate_ids, dtype=torch.long, device=device)
     weights = lm_head.weight.index_select(0, cands).float()
     return weights @ final_state
+
+
+def _forward_candidate_logits_batch(
+    decoder: Any,
+    lm_head: Any,
+    input_ids_list: list[list[int]],
+    candidate_ids_list: list[list[int]],
+    device: str,
+    pad_token_id: int,
+) -> list[torch.Tensor]:
+    """Run one right-padded causal forward and extract each row's final-position logits.
+
+    Causal attention prevents right-padded suffix tokens from affecting the real tokens,
+    so no attention mask is needed for correctness. Padding only aligns the batch tensor.
+    """
+
+    if len(input_ids_list) != len(candidate_ids_list):
+        raise ValueError("input_ids_list and candidate_ids_list must have the same length")
+    if not input_ids_list:
+        return []
+    if len(input_ids_list) == 1:
+        return [
+            _forward_candidate_logits(
+                decoder, lm_head, input_ids_list[0], candidate_ids_list[0], device
+            )
+        ]
+    if any(len(ids) == 0 for ids in input_ids_list):
+        raise ValueError("input_ids rows must not be empty")
+    if not 0 <= int(pad_token_id) < int(lm_head.weight.shape[0]):
+        raise ValueError("pad_token_id is outside the model embedding vocabulary")
+
+    max_len = max(len(ids) for ids in input_ids_list)
+    padded = torch.full(
+        (len(input_ids_list), max_len),
+        int(pad_token_id),
+        dtype=torch.long,
+        device=device,
+    )
+    for row, ids in enumerate(input_ids_list):
+        padded[row, : len(ids)] = torch.tensor(ids, dtype=torch.long, device=device)
+
+    outputs = decoder(input_ids=padded, attention_mask=None, use_cache=False)
+    hidden = _last_hidden_state(outputs)
+    logits_rows: list[torch.Tensor] = []
+    for row, (ids, candidate_ids) in enumerate(zip(input_ids_list, candidate_ids_list, strict=True)):
+        final_state = hidden[row, len(ids) - 1].float()
+        cands = torch.tensor(candidate_ids, dtype=torch.long, device=device)
+        weights = lm_head.weight.index_select(0, cands).float()
+        logits_rows.append(weights @ final_state)
+    return logits_rows
+
+
+def _verify_causal_batch_parity(
+    decoder: Any,
+    lm_head: Any,
+    examples: list[CompiledTrainingExample],
+    device: str,
+    pad_token_id: int,
+    dtype: Any,
+) -> tuple[bool, float]:
+    """Compare single-row and right-padded batched logits on up to four varied lengths."""
+
+    by_length: dict[int, list[CompiledTrainingExample]] = defaultdict(list)
+    for example in examples:
+        if example.input_ids and example.candidate_ids:
+            by_length[len(example.input_ids)].append(example)
+
+    selected: list[CompiledTrainingExample] = []
+    while len(selected) < 4:
+        progressed = False
+        for length in sorted(by_length):
+            if by_length[length]:
+                selected.append(by_length[length].pop(0))
+                progressed = True
+                if len(selected) >= 4:
+                    break
+        if not progressed:
+            break
+    if len(selected) < 2:
+        return True, 0.0
+
+    was_training = bool(getattr(decoder, "training", False))
+    try:
+        if hasattr(decoder, "eval"):
+            decoder.eval()
+        with torch.inference_mode():
+            single_logits = [
+                _forward_candidate_logits(
+                    decoder, lm_head, ex.input_ids, ex.candidate_ids, device
+                )
+                for ex in selected
+            ]
+            batched_logits = _forward_candidate_logits_batch(
+                decoder,
+                lm_head,
+                [ex.input_ids for ex in selected],
+                [ex.candidate_ids for ex in selected],
+                device,
+                pad_token_id,
+            )
+        max_abs_diff = 0.0
+        max_prob_diff = 0.0
+        for single, batched in zip(single_logits, batched_logits, strict=True):
+            if tuple(single.shape) != tuple(batched.shape):
+                return False, float("inf")
+            max_abs_diff = max(
+                max_abs_diff, float((single - batched).abs().max().detach().cpu())
+            )
+            max_prob_diff = max(
+                max_prob_diff,
+                float(
+                    (torch.softmax(single, dim=0) - torch.softmax(batched, dim=0))
+                    .abs()
+                    .max()
+                    .detach()
+                    .cpu()
+                ),
+            )
+    except Exception:  # noqa: BLE001 - batching is optional; callers fall back to row-wise inference
+        return False, float("inf")
+    finally:
+        if hasattr(decoder, "train"):
+            decoder.train(was_training)
+
+    half_precision = dtype in (torch.bfloat16, torch.float16) or str(dtype) in {
+        "torch.bfloat16",
+        "torch.float16",
+        "bfloat16",
+        "float16",
+    }
+    if half_precision:
+        return (max_abs_diff <= 0.25 and max_prob_diff <= 0.02), max_abs_diff
+    return max_abs_diff <= 1e-4, max_abs_diff
 
 
 def _evaluate_val(
@@ -180,6 +401,8 @@ def _evaluate_val(
     lm_head: Any,
     val_dataset: DecisionTrainDataset,
     device: str,
+    eval_batch_size: int = 1,
+    max_batch_tokens: int = 0,
 ) -> tuple[dict[str, Any], list[tuple[str, list[float], int]]]:
     model.eval()
     rows_all: list[tuple[list[float], int]] = []
@@ -187,16 +410,61 @@ def _evaluate_val(
     per_slice: dict[str, list[tuple[list[float], int]]] = {}
     per_kind: dict[str, list[tuple[list[float], int]]] = {}
 
+    def record(example: CompiledTrainingExample, logits: torch.Tensor) -> None:
+        assert example.hard_index is not None
+        probs = torch.softmax(logits, dim=0).cpu().tolist()
+        rows_all.append((probs, example.hard_index))
+        raw_logits_by_kind.append((example.kind, logits.cpu().tolist(), example.hard_index))
+        per_slice.setdefault(example.slice, []).append((probs, example.hard_index))
+        per_kind.setdefault(example.kind, []).append((probs, example.hard_index))
+
+    valid_indices = [
+        index
+        for index, example in enumerate(val_dataset.examples)
+        if example.hard_index is not None
+    ]
+    eval_batch_size = max(1, int(eval_batch_size))
+    if eval_batch_size > 1:
+        valid_indices.sort(
+            key=lambda index: (len(val_dataset.examples[index].input_ids), index)
+        )
+
+    pad_token_id = _valid_pad_token_id(
+        [getattr(getattr(decoder, "config", None), "pad_token_id", None)],
+        int(lm_head.weight.shape[0]),
+    )
+
     with torch.inference_mode():
-        for ex in val_dataset:
-            if ex.hard_index is None:
-                continue
-            logits = _forward_candidate_logits(decoder, lm_head, ex.input_ids, ex.candidate_ids, device)
-            probs = torch.softmax(logits, dim=0).cpu().tolist()
-            rows_all.append((probs, ex.hard_index))
-            raw_logits_by_kind.append((ex.kind, logits.cpu().tolist(), ex.hard_index))
-            per_slice.setdefault(ex.slice, []).append((probs, ex.hard_index))
-            per_kind.setdefault(ex.kind, []).append((probs, ex.hard_index))
+        for start in range(0, len(valid_indices), eval_batch_size):
+            indices = valid_indices[start : start + eval_batch_size]
+            candidate_examples = [val_dataset[index] for index in indices]
+            example_groups = _split_by_token_budget(
+                candidate_examples,
+                [len(example.input_ids) for example in candidate_examples],
+                max_batch_tokens,
+            )
+            for examples in example_groups:
+                if eval_batch_size == 1:
+                    logits_rows = [
+                        _forward_candidate_logits(
+                            decoder,
+                            lm_head,
+                            examples[0].input_ids,
+                            examples[0].candidate_ids,
+                            device,
+                        )
+                    ]
+                else:
+                    logits_rows = _forward_candidate_logits_batch(
+                        decoder,
+                        lm_head,
+                        [example.input_ids for example in examples],
+                        [example.candidate_ids for example in examples],
+                        device,
+                        int(pad_token_id),
+                    )
+                for example, logits in zip(examples, logits_rows, strict=True):
+                    record(example, logits)
 
     model.train()
     return (
@@ -248,7 +516,9 @@ def _calibrated_metrics(
     return _classification_metrics(rows)
 
 
-def _build_rlcd_polish_subset(samples: list[DecisionSample], seed: int) -> list[DecisionSample]:
+def _build_rlcd_polish_subset(
+    samples: list[DecisionSample], seed: int, max_samples: int = 0
+) -> list[DecisionSample]:
     rng = random.Random(seed)
     core = [
         s
@@ -271,7 +541,136 @@ def _build_rlcd_polish_subset(samples: list[DecisionSample], seed: int) -> list[
     n_anchor = min(len(anchor), max(1500, int(len(core) * 0.45)))
     combined = core + anchor[:n_anchor]
     rng.shuffle(combined)
+    if max_samples > 0:
+        return _deterministic_balanced_subset(combined, max_samples, seed + 17)
     return combined
+
+
+def _split_by_token_budget(
+    items: list[Any], lengths: list[int], max_batch_tokens: int
+) -> list[list[Any]]:
+    """Split items so batch_rows * max_row_len fits the token budget when possible."""
+
+    if len(items) != len(lengths):
+        raise ValueError("items and lengths must have the same length")
+    if max_batch_tokens <= 0:
+        return [list(items)] if items else []
+
+    batches: list[list[Any]] = []
+    current: list[Any] = []
+    current_max_len = 0
+    for item, length in zip(items, lengths, strict=True):
+        row_len = max(1, int(length))
+        if current:
+            prospective_max_len = max(current_max_len, row_len)
+            if (len(current) + 1) * prospective_max_len > max_batch_tokens:
+                batches.append(current)
+                current = []
+                current_max_len = 0
+        current.append(item)
+        current_max_len = max(current_max_len, row_len)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _forward_order_perm_logits(
+    decoder: Any,
+    lm_head: Any,
+    examples: list[Any],
+    order_positions: list[int],
+    device: str,
+    pad_token_id: int,
+    max_batch_tokens: int = 0,
+) -> list[torch.Tensor]:
+    """Forward order-permuted rows in token-budgeted sub-batches."""
+
+    if not order_positions:
+        return []
+    lengths = []
+    for position in order_positions:
+        perm_input_ids = examples[position].perm_input_ids
+        if perm_input_ids is None:
+            raise ValueError("order-permuted row is missing perm_input_ids")
+        lengths.append(len(perm_input_ids))
+
+    perm_logits_rows: list[torch.Tensor] = []
+    position_groups = _split_by_token_budget(order_positions, lengths, max_batch_tokens)
+    for positions in position_groups:
+        perm_logits_rows.extend(
+            _forward_candidate_logits_batch(
+                decoder,
+                lm_head,
+                [examples[position].perm_input_ids for position in positions],
+                [examples[position].perm_candidate_ids for position in positions],
+                device,
+                int(pad_token_id),
+            )
+        )
+    return perm_logits_rows
+
+
+def _length_bucketed_microbatches(
+    train_dataset: DecisionTrainDataset,
+    micro_batch_size: int,
+    seed: str,
+    max_batch_tokens: int = 0,
+) -> list[list[int]]:
+    """Sort by length in large buckets, then locally shuffle exact-size micro-batches."""
+
+    indices = sorted(
+        range(len(train_dataset)),
+        key=lambda index: (len(train_dataset.examples[index].input_ids), index),
+    )
+    rng = random.Random(seed)
+    bucket_size = micro_batch_size * 16
+    microbatches: list[list[int]] = []
+    for bucket_start in range(0, len(indices), bucket_size):
+        bucket = indices[bucket_start : bucket_start + bucket_size]
+        rng.shuffle(bucket)
+        for start in range(0, len(bucket), micro_batch_size):
+            microbatch = bucket[start : start + micro_batch_size]
+            if not microbatch:
+                continue
+            lengths = [
+                len(train_dataset.examples[index].input_ids) for index in microbatch
+            ]
+            microbatches.extend(_split_by_token_budget(microbatch, lengths, max_batch_tokens))
+    rng.shuffle(microbatches)
+    return microbatches
+
+
+def _build_optimizer(
+    trainable: list[torch.nn.Parameter],
+    *,
+    optimizer_name: str,
+    lr: float,
+    weight_decay: float,
+    device: str,
+) -> Any:
+    if optimizer_name == "adamw":
+        return torch.optim.AdamW(
+            trainable,
+            lr=lr,
+            weight_decay=weight_decay,
+            fused=(device.startswith("cuda") and torch.cuda.is_available()),
+        )
+    if optimizer_name == "paged_adamw_8bit":
+        if not device.startswith("cuda"):
+            raise ValueError("paged_adamw_8bit requires a CUDA device")
+        try:
+            import bitsandbytes
+        except ImportError as exc:
+            raise RuntimeError(
+                "--optimizer paged_adamw_8bit requires bitsandbytes; "
+                "install bitsandbytes or use --optimizer adamw"
+            ) from exc
+        return bitsandbytes.optim.PagedAdamW8bit(
+            trainable,
+            lr=lr,
+            weight_decay=weight_decay,
+        )
+    raise ValueError(f"unsupported optimizer: {optimizer_name}")
 
 
 def run_stage(
@@ -296,15 +695,37 @@ def run_stage(
     best_dir: Path,
     tokenizer: Any,
     log_every: int = 40,
+    micro_batch_size: int = 1,
+    optimizer_name: str = "adamw",
+    max_batch_tokens: int = 0,
 ) -> tuple[float, list[dict[str, Any]]]:
+    if grad_accum < 1:
+        raise ValueError("grad_accum must be positive")
+    micro_batch_size = max(1, int(micro_batch_size))
+    max_batch_tokens = max(0, int(max_batch_tokens))
+    pad_token_id = _valid_pad_token_id(
+        [
+            getattr(tokenizer, "pad_token_id", None),
+            getattr(tokenizer, "eos_token_id", None),
+            getattr(getattr(decoder, "config", None), "pad_token_id", None),
+        ],
+        int(lm_head.weight.shape[0]),
+    )
+
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(
+    optimizer = _build_optimizer(
         trainable,
+        optimizer_name=optimizer_name,
         lr=lr,
         weight_decay=weight_decay,
-        fused=(device.startswith("cuda") and torch.cuda.is_available()),
+        device=device,
     )
-    steps_per_epoch = max(1, math.ceil(len(train_dataset) / grad_accum))
+
+    def supervised(example: CompiledTrainingExample) -> bool:
+        return example.hard_index is not None or example.teacher_probs is not None
+
+    valid_count = sum(1 for example in train_dataset.examples if supervised(example))
+    steps_per_epoch = max(1, math.ceil(max(1, valid_count) / grad_accum))
     total_steps = max(1, steps_per_epoch * epochs)
     warmup_steps = max(1, int(total_steps * warmup_ratio))
 
@@ -316,10 +737,55 @@ def run_stage(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
-    def identity_collate(batch: list[CompiledTrainingExample]) -> list[CompiledTrainingExample]:
-        return batch
+    def accumulation_group_size(group_index: int) -> int:
+        start = group_index * grad_accum
+        end = min(start + grad_accum, valid_count)
+        return max(1, end - start)
 
-    loader = DataLoader(train_dataset, batch_size=1, shuffle=True, collate_fn=identity_collate)
+    def losses_for_part(
+        examples: list[CompiledTrainingExample], logits_rows: list[torch.Tensor]
+    ) -> list[torch.Tensor]:
+        losses: list[torch.Tensor] = []
+        order_positions: list[int] = []
+        for position, (example, logits) in enumerate(
+            zip(examples, logits_rows, strict=True)
+        ):
+            loss = candidate_decision_loss_torch(
+                logits,
+                hard_index=example.hard_index,
+                teacher_probs=example.teacher_probs,
+                alpha_kl=alpha_kl,
+                lambda_brier=lambda_brier,
+            )
+            if logit_l2_weight > 0:
+                centered = logits - logits.mean()
+                loss = loss + logit_l2_weight * centered.pow(2).mean()
+            losses.append(loss)
+            if (
+                order_kl_weight > 0
+                and example.perm_input_ids is not None
+                and example.perm_candidate_ids is not None
+                and example.perm_indices is not None
+            ):
+                order_positions.append(position)
+
+        if order_positions:
+            perm_logits_rows = _forward_order_perm_logits(
+                decoder,
+                lm_head,
+                examples,
+                order_positions,
+                device,
+                int(pad_token_id),
+                max_batch_tokens=max_batch_tokens,
+            )
+            for position, perm_logits in zip(order_positions, perm_logits_rows, strict=True):
+                example = examples[position]
+                losses[position] = losses[position] + order_kl_weight * order_consistency_kl_torch(
+                    logits_rows[position], perm_logits, example.perm_indices
+                )
+        return losses
+
     history: list[dict[str, Any]] = []
     global_step = 0
     model.train()
@@ -327,63 +793,88 @@ def run_stage(
     for epoch in range(epochs):
         train_dataset.set_epoch(epoch)
         optimizer.zero_grad(set_to_none=True)
+        group_index = 0
+        group_size = accumulation_group_size(group_index)
         pending = 0
         running_loss = 0.0
+        processed_valid = 0
         t_ep = time.perf_counter()
+        microbatches = _length_bucketed_microbatches(
+            train_dataset,
+            micro_batch_size,
+            f"{stage_name}:{epoch}",
+            max_batch_tokens=max_batch_tokens,
+        )
 
-        for ex_idx, batch in enumerate(loader, start=1):
-            ex = batch[0]
-            if ex.hard_index is None and ex.teacher_probs is None:
-                continue
-            logits = _forward_candidate_logits(decoder, lm_head, ex.input_ids, ex.candidate_ids, device)
-            loss = candidate_decision_loss_torch(
-                logits,
-                hard_index=ex.hard_index,
-                teacher_probs=ex.teacher_probs,
-                alpha_kl=alpha_kl,
-                lambda_brier=lambda_brier,
+        for indices in microbatches:
+            candidate_examples = [train_dataset[index] for index in indices]
+            candidate_examples = [example for example in candidate_examples if supervised(example)]
+            example_groups = _split_by_token_budget(
+                candidate_examples,
+                [len(example.input_ids) for example in candidate_examples],
+                max_batch_tokens,
             )
-            if logit_l2_weight > 0:
-                centered = logits - logits.mean()
-                loss = loss + logit_l2_weight * centered.pow(2).mean()
-            if (
-                order_kl_weight > 0
-                and ex.perm_input_ids is not None
-                and ex.perm_candidate_ids is not None
-                and ex.perm_indices is not None
-            ):
-                perm_logits = _forward_candidate_logits(
-                    decoder, lm_head, ex.perm_input_ids, ex.perm_candidate_ids, device
-                )
-                loss = loss + order_kl_weight * order_consistency_kl_torch(
-                    logits, perm_logits, ex.perm_indices
-                )
+            for batch_examples in example_groups:
+                offset = 0
+                while offset < len(batch_examples):
+                    capacity = group_size - pending
+                    if capacity <= 0:
+                        raise RuntimeError("accumulation group boundary was not reset correctly")
+                    part = batch_examples[offset : offset + capacity]
+                    offset += len(part)
 
-            (loss / grad_accum).backward()
-            running_loss += float(loss.detach().cpu())
-            pending += 1
-
-            if pending >= grad_accum or ex_idx == len(train_dataset):
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-                avg_loss = running_loss / max(1, pending)
-                if global_step % log_every == 0 or global_step == total_steps:
-                    elapsed = time.perf_counter() - t_ep
-                    speed = ex_idx / max(elapsed, 1e-6)
-                    eta_m = ((len(train_dataset) - ex_idx) / max(speed, 1e-6)) / 60.0
-                    print(
-                        f"[{stage_name}] ep={epoch+1}/{epochs} step={global_step}/{total_steps} "
-                        f"loss={avg_loss:.4f} lr={scheduler.get_last_lr()[0]:.2e} "
-                        f"speed={speed:.1f} ex/s eta_ep={eta_m:.1f}m",
-                        flush=True,
+                    logits_rows = _forward_candidate_logits_batch(
+                        decoder,
+                        lm_head,
+                        [example.input_ids for example in part],
+                        [example.candidate_ids for example in part],
+                        device,
+                        int(pad_token_id),
                     )
-                pending = 0
-                running_loss = 0.0
+                    losses = losses_for_part(part, logits_rows)
+                    scaled_loss = torch.stack([loss / group_size for loss in losses]).sum()
+                    scaled_loss.backward()
 
-        val_metrics, _ = _evaluate_val(model, decoder, lm_head, val_dataset, device)
+                    running_loss += sum(float(loss.detach().cpu()) for loss in losses)
+                    pending += len(part)
+                    processed_valid += len(part)
+
+                    if pending == group_size:
+                        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        global_step += 1
+                        avg_loss = running_loss / max(1, pending)
+                        if global_step % log_every == 0 or global_step == total_steps:
+                            elapsed = time.perf_counter() - t_ep
+                            speed = processed_valid / max(elapsed, 1e-6)
+                            eta_m = ((valid_count - processed_valid) / max(speed, 1e-6)) / 60.0
+                            print(
+                                f"[{stage_name}] ep={epoch+1}/{epochs} step={global_step}/{total_steps} "
+                                f"loss={avg_loss:.4f} lr={scheduler.get_last_lr()[0]:.2e} "
+                                f"speed={speed:.1f} ex/s eta_ep={eta_m:.1f}m",
+                                flush=True,
+                            )
+                        pending = 0
+                        running_loss = 0.0
+                        group_index += 1
+                        group_size = accumulation_group_size(group_index)
+
+        if pending != 0:
+            raise RuntimeError(
+                f"accumulation ended with {pending} pending examples; expected exact group sizes"
+            )
+
+        val_metrics, _ = _evaluate_val(
+            model,
+            decoder,
+            lm_head,
+            val_dataset,
+            device,
+            eval_batch_size=micro_batch_size,
+            max_batch_tokens=max_batch_tokens,
+        )
         ov = val_metrics["overall"]
         acc = float(ov["accuracy"] or 0.0)
         ece = float(ov["ece"] or 1.0)
@@ -416,13 +907,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
     parser.add_argument("--teacher-model", default="agentscope-ai/Piccolo-4B")
+    parser.add_argument("--teacher-twice-max-tokens", type=int, default=3000)
     parser.add_argument("--max-distill", type=int, default=14000)
     parser.add_argument("--skip-distill", action="store_true")
+    parser.add_argument("--distilled-train-dataset", default="")
+    parser.add_argument("--max-train-samples", type=int, default=0)
+    parser.add_argument("--max-val-samples", type=int, default=0)
     parser.add_argument("--epochs-sft", type=int, default=2)
     parser.add_argument("--epochs-rlcd", type=int, default=1)
+    parser.add_argument("--rlcd-max-samples", type=int, default=0)
     parser.add_argument("--lr-sft", type=float, default=2.2e-5)
     parser.add_argument("--lr-rlcd", type=float, default=5e-6)
     parser.add_argument("--grad-accum", type=int, default=32)
+    parser.add_argument("--micro-batch-size", type=int, default=0)
+    parser.add_argument("--max-batch-tokens", type=int, default=0)
+    parser.add_argument("--optimizer", choices=["adamw", "paged_adamw_8bit"], default="adamw")
     parser.add_argument("--max-row-tokens", type=int, default=3584)
     parser.add_argument("--twice-max-tokens", type=int, default=1536)
     parser.add_argument("--gradient-checkpointing", action="store_true", default=True)
@@ -433,6 +932,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--logit-l2", type=float, default=0.003)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+    if args.micro_batch_size < 0:
+        parser.error("--micro-batch-size must be non-negative")
+    if args.max_batch_tokens < 0:
+        parser.error("--max-batch-tokens must be non-negative")
+    if args.rlcd_max_samples < 0:
+        parser.error("--rlcd-max-samples must be non-negative")
+    if args.max_train_samples < 0 or args.max_val_samples < 0:
+        parser.error("--max-train-samples and --max-val-samples must be non-negative")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -449,8 +956,37 @@ def main(argv: list[str] | None = None) -> int:
     train_samples = load_jsonl(args.train_dataset)
     val_samples = load_jsonl(args.val_dataset)
 
+    distilled_input = Path(args.distilled_train_dataset) if args.distilled_train_dataset else None
+    use_pre_distilled = distilled_input is not None and distilled_input.is_file()
+    if distilled_input is not None and not use_pre_distilled:
+        print(f"[train] distilled dataset not found, falling back to raw train dataset: {distilled_input}", flush=True)
+    if use_pre_distilled:
+        assert distilled_input is not None
+        train_samples = load_jsonl(distilled_input)
+        print(f"[train] Loaded pre-distilled train dataset: {distilled_input}", flush=True)
+
+    if args.max_train_samples > 0:
+        train_samples = _deterministic_balanced_subset(
+            train_samples, args.max_train_samples, args.seed
+        )
+    if args.max_val_samples > 0:
+        val_samples = _deterministic_balanced_subset(
+            val_samples, args.max_val_samples, args.seed + 1
+        )
+    if args.max_train_samples > 0 or args.max_val_samples > 0:
+        print(
+            f"[train] Pilot subset: train={len(train_samples)} val={len(val_samples)}",
+            flush=True,
+        )
+
     distill_stats: dict[str, Any] = {"skipped": True}
-    if not args.skip_distill and args.teacher_model and args.max_distill > 0:
+    if use_pre_distilled:
+        distill_stats = {
+            "skipped": True,
+            "reason": "loaded_distilled_train_dataset",
+            "path": str(distilled_input),
+        }
+    elif not args.skip_distill and args.teacher_model and args.max_distill > 0:
         distilled_path = out_dir / "train_distilled.jsonl"
         train_samples, distill_stats = distill_with_teacher(
             train_samples,
@@ -460,7 +996,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             out_path=distilled_path,
             max_row_tokens=args.max_row_tokens,
-            twice_max_tokens=args.twice_max_tokens,
+            twice_max_tokens=args.teacher_twice_max_tokens,
         )
 
     print(f"[train] Loading student {args.model} on {device} ({dtype})...", flush=True)
@@ -516,6 +1052,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[train] Compiled: train={len(train_ds)} (skipped={train_ds.skipped_overflow}), val={len(val_ds)}", flush=True)
 
+    micro_batch_size = (
+        args.micro_batch_size
+        if args.micro_batch_size > 0
+        else (8 if device.startswith("cuda") else 1)
+    )
+    pad_token_id = _valid_pad_token_id(
+        [
+            getattr(tokenizer, "pad_token_id", None),
+            getattr(tokenizer, "eos_token_id", None),
+            getattr(cfg, "pad_token_id", None),
+        ],
+        int(lm_head.weight.shape[0]),
+    )
+
+    parity_max_abs_diff = 0.0
+    if micro_batch_size > 1:
+        parity_ok, parity_max_abs_diff = _verify_causal_batch_parity(
+            decoder,
+            lm_head,
+            train_ds.examples,
+            device,
+            int(pad_token_id),
+            dtype,
+        )
+        if parity_ok:
+            print(
+                f"[train] causal micro-batch parity ok: max_abs_diff={parity_max_abs_diff:.3e}",
+                flush=True,
+            )
+        else:
+            print(
+                "[train] WARNING: causal micro-batch parity failed "
+                f"(max_abs_diff={parity_max_abs_diff:.3e}); falling back to micro_batch_size=1",
+                flush=True,
+            )
+            micro_batch_size = 1
+
     best_dir = out_dir / "merged"
     best_score = float("-inf")
     best_score, hist_sft = run_stage(
@@ -538,11 +1111,18 @@ def main(argv: list[str] | None = None) -> int:
         best_score=best_score,
         best_dir=best_dir,
         tokenizer=tokenizer,
+        micro_batch_size=micro_batch_size,
+        optimizer_name=args.optimizer,
+        max_batch_tokens=args.max_batch_tokens,
     )
 
     hist_rlcd: list[dict[str, Any]] = []
     if args.epochs_rlcd > 0:
-        rlcd_samples = _build_rlcd_polish_subset(train_samples, args.seed + 99)
+        rlcd_samples = _build_rlcd_polish_subset(
+            train_samples,
+            args.seed + 99,
+            max_samples=args.rlcd_max_samples,
+        )
         rlcd_ds = DecisionTrainDataset(
             rlcd_samples,
             tokenizer,
@@ -575,13 +1155,24 @@ def main(argv: list[str] | None = None) -> int:
             best_score=best_score,
             best_dir=best_dir,
             tokenizer=tokenizer,
+            micro_batch_size=micro_batch_size,
+            optimizer_name=args.optimizer,
+            max_batch_tokens=args.max_batch_tokens,
         )
 
     # Reload best checkpoint and fit per-primitive temperature calibration
     best_model = model_cls.from_pretrained(best_dir, dtype=dtype).to(device)
     best_dec = extract_decoder(best_model)
     best_head = best_model.get_output_embeddings()
-    final_val, raw_logits = _evaluate_val(best_model, best_dec, best_head, val_ds, device)
+    final_val, raw_logits = _evaluate_val(
+        best_model,
+        best_dec,
+        best_head,
+        val_ds,
+        device,
+        eval_batch_size=micro_batch_size,
+        max_batch_tokens=args.max_batch_tokens,
+    )
     temps = _fit_temperatures(raw_logits)
     cal_ov = _calibrated_metrics(raw_logits, temps)
     (best_dir / "calibration.json").write_text(
@@ -607,6 +1198,11 @@ def main(argv: list[str] | None = None) -> int:
         else 0.0,
         "train_examples": len(train_ds),
         "val_examples": len(val_ds),
+        "micro_batch_size": micro_batch_size,
+        "optimizer": args.optimizer,
+        "max_batch_tokens": args.max_batch_tokens,
+        "rlcd_max_samples": args.rlcd_max_samples,
+        "causal_batch_parity_max_abs_diff": parity_max_abs_diff,
         "best_selection_score": best_score,
         "calibration_temperatures": temps,
         "raw_val": final_val,

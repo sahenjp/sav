@@ -55,14 +55,21 @@ class TorchDecisionEngine(DecisionEngine):
 
         torch_dtype = getattr(torch, dtype) if dtype else None
         load_kwargs = {"dtype": torch_dtype} if torch_dtype is not None else {}
+        if attention_mode == "bidirectional_prompt":
+            load_kwargs["attn_implementation"] = "sdpa"
         model_type = getattr(probe_config, "model_type", None)
         model_class = AutoModelForImageTextToText if model_type == "qwen3_5" else AutoModelForCausalLM
         try:
             self.model = model_class.from_pretrained(model_name_or_path, **load_kwargs)
         except TypeError:
-            if torch_dtype is not None:
-                load_kwargs = {"torch_dtype": torch_dtype}
-            self.model = model_class.from_pretrained(model_name_or_path, **load_kwargs)
+            fallback_kwargs = dict(load_kwargs)
+            if torch_dtype is not None and "dtype" in fallback_kwargs:
+                fallback_kwargs["torch_dtype"] = fallback_kwargs.pop("dtype")
+            try:
+                self.model = model_class.from_pretrained(model_name_or_path, **fallback_kwargs)
+            except TypeError:
+                fallback_kwargs.pop("attn_implementation", None)
+                self.model = model_class.from_pretrained(model_name_or_path, **fallback_kwargs)
 
         if device:
             self.model = self.model.to(device)

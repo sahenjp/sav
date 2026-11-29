@@ -5,6 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import json
 import math
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -48,6 +49,68 @@ def test_teacher_distillation_aligns_score_list_and_preserves_disagreement(tmp_p
     assert stats["skipped"] == 0
 
 
+def test_teacher_distillation_prioritizes_hard_reasoning_and_writes_atomic_checkpoints(
+    tmp_path, monkeypatch
+):
+    from train import colab_distill_and_train as trainer
+
+    def make_score(sample_id: str, slice_name: str, source: str) -> DecisionSample:
+        return DecisionSample(
+            id=sample_id,
+            state="A concise answer.",
+            question="Rate its quality.",
+            type="score",
+            criteria=["poor", "adequate", "strong"],
+            hard_label=1,
+            slice=slice_name,
+            source=source,
+        )
+
+    samples = [
+        make_score("ordinary-1", "ja_core", "synthetic"),
+        make_score("hard-1", "general_reasoning_nli", "hard_reasoning_math"),
+        make_score("ordinary-2", "routing_workflow", "synthetic"),
+        make_score("hard-2", "safety_malicious", "hard_reasoning_multistep"),
+        make_score("ordinary-3", "agent_harness", "synthetic"),
+        make_score("ordinary-4", "nsfw_moderation", "synthetic"),
+    ]
+
+    def decide(_request):
+        answer = SimpleNamespace(probabilities={"0": 0.1, "1": 0.8, "2": 0.1})
+        return SimpleNamespace(answers={"q": answer})
+
+    engine = SimpleNamespace(decide=decide, close=lambda: None)
+    monkeypatch.setattr(trainer, "TorchDecisionEngine", lambda *args, **kwargs: engine)
+
+    real_save_jsonl = trainer.save_jsonl
+    save_paths = []
+
+    def recording_save_jsonl(path, rows):
+        save_paths.append(Path(path))
+        real_save_jsonl(path, rows)
+
+    monkeypatch.setattr(trainer, "save_jsonl", recording_save_jsonl)
+    output = tmp_path / "distilled.jsonl"
+    rows, stats = trainer.distill_with_teacher(
+        samples,
+        teacher_model="stub",
+        max_distill=3,
+        device="cpu",
+        seed=42,
+        out_path=output,
+        checkpoint_every=2,
+    )
+
+    hard_rows = [row for row in rows if row.source.startswith("hard_reasoning")]
+    assert all(row.target_dist is not None for row in hard_rows)
+    assert sum(row.target_dist is not None for row in rows) == 3
+    assert stats["requested"] == 3
+    assert len(save_paths) == 2  # row 2 checkpoint plus final completion checkpoint
+    assert all(path.name == "distilled.jsonl.tmp" for path in save_paths)
+    assert output.exists()
+    assert not (tmp_path / "distilled.jsonl.tmp").exists()
+
+
 def make_bytelevel_tokenizer():
     tokenizers = pytest.importorskip("tokenizers")
     transformers = pytest.importorskip("transformers")
@@ -70,6 +133,69 @@ def make_bytelevel_tokenizer():
     backend.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = tokenizers.decoders.ByteLevel()
     return transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
+
+
+def test_torch_engine_bidirectional_prompt_loads_with_sdpa_and_legacy_fallback(monkeypatch):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from sav.engine.torch_engine import TorchDecisionEngine
+
+    class TinyAttention(torch.nn.Module):
+        def forward(self, hidden_states, attention_mask=None):
+            return hidden_states
+
+    class TinyDecoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = TinyAttention()
+
+    class TinyCausalLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = TinyDecoder()
+            self.lm_head = torch.nn.Linear(4, 512, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    loader_calls = []
+
+    class StubModelLoader:
+        @classmethod
+        def from_pretrained(cls, _path, **kwargs):
+            loader_calls.append(dict(kwargs))
+            if len(loader_calls) == 1 and "dtype" in kwargs:
+                raise TypeError("legacy transformers expects torch_dtype")
+            return TinyCausalLM()
+
+    class StubTokenizerLoader:
+        @classmethod
+        def from_pretrained(cls, _path):
+            return make_bytelevel_tokenizer()
+
+    class StubConfigLoader:
+        @classmethod
+        def from_pretrained(cls, _path):
+            return SimpleNamespace(model_type="qwen2")
+
+    monkeypatch.setattr(transformers, "AutoModelForCausalLM", StubModelLoader)
+    monkeypatch.setattr(transformers, "AutoTokenizer", StubTokenizerLoader)
+    monkeypatch.setattr(transformers, "AutoConfig", StubConfigLoader)
+
+    engine = TorchDecisionEngine(
+        "stub-model",
+        attention_mode="bidirectional_prompt",
+        device="cpu",
+        dtype="float32",
+    )
+    try:
+        assert len(loader_calls) == 2
+        assert all(call["attn_implementation"] == "sdpa" for call in loader_calls)
+        assert "dtype" in loader_calls[0]
+        assert loader_calls[1]["torch_dtype"] is torch.float32
+    finally:
+        engine.close()
 
 
 def make_choice_sample() -> DecisionSample:
@@ -191,6 +317,314 @@ def make_tiny_hf_checkpoint(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(path)
     tokenizer.save_pretrained(path)
+
+
+def test_forward_candidate_logits_batch_matches_single_row_within_tolerance():
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from train import colab_distill_and_train as trainer
+
+    torch.manual_seed(7)
+    tokenizer = make_bytelevel_tokenizer()
+    config = transformers.Qwen2Config(
+        vocab_size=len(tokenizer),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+        bos_token_id=0,
+        eos_token_id=0,
+        pad_token_id=0,
+    )
+    model = transformers.AutoModelForCausalLM.from_config(config)
+    model.eval()
+    decoder = model.model
+    lm_head = model.get_output_embeddings()
+    input_ids_list = [
+        [2, 3, 4, 5, 6],
+        [7, 8, 9, 10, 11, 12, 13],
+        [14, 15, 16, 17],
+    ]
+    candidate_ids_list = [[40, 41, 42], [40, 41, 42], [40, 41, 42]]
+
+    with torch.inference_mode():
+        single_rows = [
+            trainer._forward_candidate_logits(decoder, lm_head, ids, cands, "cpu")
+            for ids, cands in zip(input_ids_list, candidate_ids_list, strict=True)
+        ]
+        batched_rows = trainer._forward_candidate_logits_batch(
+            decoder, lm_head, input_ids_list, candidate_ids_list, "cpu", 0
+        )
+    max_diff = max(
+        float((single - batched).abs().max())
+        for single, batched in zip(single_rows, batched_rows, strict=True)
+    )
+    assert max_diff <= 1e-5
+
+    examples = [
+        SimpleNamespace(input_ids=ids, candidate_ids=cands)
+        for ids, cands in zip(input_ids_list, candidate_ids_list, strict=True)
+    ]
+    model.train()
+    ok, verify_diff = trainer._verify_causal_batch_parity(
+        decoder, lm_head, examples, "cpu", 0, torch.float32
+    )
+    assert model.training
+    assert ok
+    assert verify_diff <= 1e-5
+
+
+def test_length_bucketed_microbatches_respects_token_budget_and_keeps_oversized_rows_single():
+    from train import colab_distill_and_train as trainer
+
+    class LengthOnlyDataset:
+        def __init__(self, lengths: list[int]):
+            self.examples = [
+                SimpleNamespace(input_ids=[0] * length) for length in lengths
+            ]
+
+        def __len__(self) -> int:
+            return len(self.examples)
+
+    lengths = [24, 24, 24, 24, 30, 30, 30, 30, 150, 8, 8, 8]
+    dataset = LengthOnlyDataset(lengths)
+    batches = trainer._length_bucketed_microbatches(
+        dataset,
+        4,
+        "token-budget-test",
+        max_batch_tokens=96,
+    )
+
+    assert sorted(index for batch in batches for index in batch) == list(range(len(lengths)))
+    assert sum(len(batch) for batch in batches) == len(lengths)
+    assert any(len(batch) < 4 for batch in batches)
+    oversized_batches = [
+        batch
+        for batch in batches
+        if any(len(dataset.examples[index].input_ids) > 96 for index in batch)
+    ]
+    assert len(oversized_batches) == 1
+    assert oversized_batches[0] == [8]
+    for batch in batches:
+        max_len = max(len(dataset.examples[index].input_ids) for index in batch)
+        if len(batch) > 1:
+            assert len(batch) * max_len <= 96
+
+
+def test_evaluate_val_applies_token_budget_to_sorted_batches(monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    examples = [
+        SimpleNamespace(
+            input_ids=[0] * length,
+            candidate_ids=[1, 2],
+            hard_index=0,
+            kind="noul",
+            slice="ja_core",
+        )
+        for length in (6, 6, 2, 2)
+    ]
+
+    class LengthDataset:
+        def __init__(self, rows):
+            self.examples = rows
+
+        def __getitem__(self, index):
+            return self.examples[index]
+
+    class EvalModel:
+        def eval(self):
+            pass
+
+        def train(self):
+            pass
+
+    captured = []
+
+    def fake_batch(
+        _decoder,
+        _lm_head,
+        input_ids_list,
+        candidate_ids_list,
+        _device,
+        _pad_token_id,
+    ):
+        captured.append([len(ids) for ids in input_ids_list])
+        return [torch.zeros(len(candidate_ids)) for candidate_ids in candidate_ids_list]
+
+    monkeypatch.setattr(trainer, "_forward_candidate_logits_batch", fake_batch)
+    decoder = SimpleNamespace(config=SimpleNamespace(pad_token_id=0))
+    lm_head = torch.nn.Linear(4, 8, bias=False)
+
+    metrics, _raw = trainer._evaluate_val(
+        EvalModel(),
+        decoder,
+        lm_head,
+        LengthDataset(examples),
+        "cpu",
+        eval_batch_size=4,
+        max_batch_tokens=10,
+    )
+
+    assert metrics["count"] == 4
+    assert captured == [[2, 2], [6], [6]]
+
+
+def test_order_perm_forward_applies_token_budget(monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    examples = [
+        SimpleNamespace(
+            perm_input_ids=[0] * length,
+            perm_candidate_ids=[1, 2],
+        )
+        for length in (6, 6, 2, 2)
+    ]
+    captured = []
+
+    def fake_batch(
+        _decoder,
+        _lm_head,
+        input_ids_list,
+        candidate_ids_list,
+        _device,
+        _pad_token_id,
+    ):
+        captured.append([len(ids) for ids in input_ids_list])
+        return [torch.zeros(len(candidate_ids)) for candidate_ids in candidate_ids_list]
+
+    monkeypatch.setattr(trainer, "_forward_candidate_logits_batch", fake_batch)
+
+    rows = trainer._forward_order_perm_logits(
+        object(),
+        object(),
+        examples,
+        [0, 1, 2, 3],
+        "cpu",
+        0,
+        max_batch_tokens=10,
+    )
+
+    assert len(rows) == 4
+    assert captured == [[6], [6], [2, 2]]
+
+
+def test_paged_adamw_8bit_optimizer_uses_bitsandbytes_when_requested(monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    captured = {}
+
+    class FakePagedAdamW8bit:
+        def __init__(self, params, *, lr, weight_decay):
+            captured["params"] = list(params)
+            captured["lr"] = lr
+            captured["weight_decay"] = weight_decay
+
+    fake_bitsandbytes = SimpleNamespace(
+        optim=SimpleNamespace(PagedAdamW8bit=FakePagedAdamW8bit)
+    )
+    monkeypatch.setitem(sys.modules, "bitsandbytes", fake_bitsandbytes)
+    parameter = torch.nn.Parameter(torch.ones(2))
+
+    optimizer = trainer._build_optimizer(
+        [parameter],
+        optimizer_name="paged_adamw_8bit",
+        lr=1e-4,
+        weight_decay=0.02,
+        device="cuda:0",
+    )
+
+    assert isinstance(optimizer, FakePagedAdamW8bit)
+    assert captured == {"params": [parameter], "lr": 1e-4, "weight_decay": 0.02}
+
+
+def test_paged_adamw_8bit_optimizer_cpu_device_fails_fast():
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    parameter = torch.nn.Parameter(torch.ones(2))
+
+    with pytest.raises(ValueError, match="^paged_adamw_8bit requires a CUDA device$"):
+        trainer._build_optimizer(
+            [parameter],
+            optimizer_name="paged_adamw_8bit",
+            lr=1e-4,
+            weight_decay=0.02,
+            device="cpu",
+        )
+
+
+def test_paged_adamw_8bit_optimizer_missing_bitsandbytes_raises_clear_runtimeerror(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import builtins
+
+    from train import colab_distill_and_train as trainer
+
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "bitsandbytes" or name.startswith("bitsandbytes."):
+            raise ModuleNotFoundError("No module named 'bitsandbytes'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    monkeypatch.delitem(sys.modules, "bitsandbytes", raising=False)
+    parameter = torch.nn.Parameter(torch.ones(2))
+
+    with pytest.raises(RuntimeError, match="paged_adamw_8bit requires bitsandbytes"):
+        trainer._build_optimizer(
+            [parameter],
+            optimizer_name="paged_adamw_8bit",
+            lr=1e-4,
+            weight_decay=0.02,
+            device="cuda:0",
+        )
+
+
+def test_rlcd_polish_subset_max_samples_is_deterministic_and_slice_balanced():
+    from train import colab_distill_and_train as trainer
+
+    slices = [
+        "safety_malicious",
+        "nsfw_moderation",
+        "agent_harness",
+        "routing_workflow",
+        "general_reasoning_nli",
+        "ja_core",
+    ]
+    samples = [
+        DecisionSample(
+            id=f"{slice_name}-{index}",
+            state="A concise answer.",
+            question="Rate its quality.",
+            type="score",
+            criteria=["poor", "adequate", "strong"],
+            hard_label=1,
+            slice=slice_name,
+        )
+        for slice_name in slices
+        for index in range(3)
+    ]
+
+    first = trainer._build_rlcd_polish_subset(samples, seed=123, max_samples=6)
+    second = trainer._build_rlcd_polish_subset(samples, seed=123, max_samples=6)
+    uncapped = trainer._build_rlcd_polish_subset(samples, seed=123)
+
+    assert len(first) == 6
+    assert len(uncapped) == len(samples)
+    assert [sample.id for sample in first] == [sample.id for sample in second]
+    assert {sample.slice for sample in first} == set(slices)
 
 
 def make_train_file(path: Path) -> Path:
@@ -359,3 +793,75 @@ def test_modal_train_dry_run_outputs_cost_step_json(tmp_path):
     for gpu in ("A100-80GB", "H100", "L40S"):
         assert payload["estimates"][gpu]["estimated_cost_usd"]["low"] >= 0
         assert payload["estimates"][gpu]["estimated_wall_clock_seconds"] >= 0
+
+
+def test_colab_distill_and_train_cpu_microbatch_cli_smoke(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    base_dir = tmp_path / "tiny-base"
+    make_tiny_hf_checkpoint(base_dir)
+    train_file = make_train_file(tmp_path / "train.jsonl")
+    val_file = make_train_file(tmp_path / "val.jsonl")
+    output_dir = tmp_path / "colab-out"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "train.colab_distill_and_train",
+            "--train-dataset",
+            str(train_file),
+            "--val-dataset",
+            str(val_file),
+            "--output-dir",
+            str(output_dir),
+            "--model",
+            str(base_dir),
+            "--skip-distill",
+            "--max-train-samples",
+            "3",
+            "--max-val-samples",
+            "3",
+            "--micro-batch-size",
+            "2",
+            "--optimizer",
+            "adamw",
+            "--max-batch-tokens",
+            "1",
+            "--rlcd-max-samples",
+            "2",
+            "--epochs-sft",
+            "1",
+            "--epochs-rlcd",
+            "0",
+            "--grad-accum",
+            "2",
+            "--max-row-tokens",
+            "512",
+            "--twice-max-tokens",
+            "0",
+            "--no-gradient-checkpointing",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=180,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "causal micro-batch parity ok" in result.stdout
+
+    summary_path = output_dir / "colab_v1_summary.json"
+    assert summary_path.exists()
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["micro_batch_size"] == 2
+    assert summary["optimizer"] == "adamw"
+    assert summary["max_batch_tokens"] == 1
+    assert summary["rlcd_max_samples"] == 2
+    assert summary["train_examples"] == 3
+    assert summary["val_examples"] == 3
+    assert summary["causal_batch_parity_max_abs_diff"] <= 1e-4
+    assert (output_dir / "merged" / "config.json").exists()
+    assert (output_dir / "merged" / "calibration.json").exists()
