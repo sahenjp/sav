@@ -21,6 +21,7 @@ import math
 import random
 import time
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,7 @@ from train.train_local import (
     VISION_NAME_MARKERS,
     _classification_metrics,
     _set_use_cache_false,
+    discover_text_linear_targets,
     extract_decoder,
 )
 
@@ -673,6 +675,79 @@ def _build_optimizer(
     raise ValueError(f"unsupported optimizer: {optimizer_name}")
 
 
+def _is_peft_model(model: Any) -> bool:
+    return all(
+        hasattr(model, attribute)
+        for attribute in ("merge_adapter", "unmerge_adapter", "get_base_model")
+    )
+
+
+def _clean_merged_peft_state_dict(base_model: Any) -> dict[str, torch.Tensor]:
+    """Return base-model weights without adapter parameters or PEFT ``base_layer`` prefixes."""
+
+    clean_state_dict: dict[str, torch.Tensor] = {}
+    cpu_copies: dict[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype], torch.Tensor] = {}
+    for key, tensor in base_model.state_dict().items():
+        if (
+            ".lora_" in key
+            or ".modules_to_save" in key
+            or key.startswith(("lora_", "modules_to_save"))
+        ):
+            continue
+        clean_key = key.replace(".base_layer.", ".")
+        if clean_key in clean_state_dict:
+            raise RuntimeError(f"duplicate checkpoint key after cleaning PEFT prefixes: {clean_key}")
+        copy_key = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
+        if copy_key not in cpu_copies:
+            cpu_copies[copy_key] = tensor.detach().cpu()
+        clean_state_dict[clean_key] = cpu_copies[copy_key]
+    if not clean_state_dict:
+        raise RuntimeError("merged PEFT checkpoint state dict is empty")
+    return clean_state_dict
+
+
+def _verify_standalone_checkpoint_loads(best_dir: Path) -> None:
+    """Verify the checkpoint through the same plain AutoModel classes used after training."""
+
+    config = AutoConfig.from_pretrained(best_dir)
+    model_cls = (
+        AutoModelForImageTextToText
+        if getattr(config, "model_type", None) == "qwen3_5"
+        else AutoModelForCausalLM
+    )
+    try:
+        probe = model_cls.from_pretrained(best_dir, device_map="meta")
+    except Exception as exc:
+        raise RuntimeError(f"standalone checkpoint failed plain AutoModel load verification: {best_dir}") from exc
+    del probe
+
+
+def _save_standalone_checkpoint(model: Any, best_dir: Path, tokenizer: Any) -> None:
+    """Save a plain merged checkpoint while preserving live PEFT training state."""
+
+    best_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_peft_model(model):
+        model.save_pretrained(best_dir)
+        tokenizer.save_pretrained(best_dir)
+        return
+
+    merged = False
+    try:
+        model.merge_adapter()
+        merged = True
+        base_model = model.get_base_model()
+        clean_state_dict = _clean_merged_peft_state_dict(base_model)
+        base_model.save_pretrained(best_dir, state_dict=clean_state_dict)
+        tokenizer.save_pretrained(best_dir)
+    finally:
+        if merged:
+            model.unmerge_adapter()
+
+    if (best_dir / "adapter_config.json").exists():
+        raise RuntimeError(f"PEFT adapter config was unexpectedly written to standalone checkpoint: {best_dir}")
+    _verify_standalone_checkpoint_loads(best_dir)
+
+
 def run_stage(
     *,
     stage_name: str,
@@ -892,9 +967,7 @@ def run_stage(
         )
         if score > best_score:
             best_score = score
-            best_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(best_dir)
-            tokenizer.save_pretrained(best_dir)
+            _save_standalone_checkpoint(model, best_dir, tokenizer)
             print(f"[{stage_name}] Saved new best checkpoint -> {best_dir} (score={best_score:.4f})", flush=True)
 
     return best_score, history
@@ -922,6 +995,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--micro-batch-size", type=int, default=0)
     parser.add_argument("--max-batch-tokens", type=int, default=0)
     parser.add_argument("--optimizer", choices=["adamw", "paged_adamw_8bit"], default="adamw")
+    parser.add_argument("--lora-rank", type=int, default=0)
+    parser.add_argument("--lora-alpha", type=int, default=0)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument("--max-row-tokens", type=int, default=3584)
     parser.add_argument("--twice-max-tokens", type=int, default=1536)
     parser.add_argument("--gradient-checkpointing", action="store_true", default=True)
@@ -940,6 +1016,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--rlcd-max-samples must be non-negative")
     if args.max_train_samples < 0 or args.max_val_samples < 0:
         parser.error("--max-train-samples and --max-val-samples must be non-negative")
+    if args.lora_rank < 0:
+        parser.error("--lora-rank must be non-negative")
+    if args.lora_alpha < 0:
+        parser.error("--lora-alpha must be non-negative")
+    if not 0.0 <= args.lora_dropout <= 1.0:
+        parser.error("--lora-dropout must be between 0 and 1")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1008,25 +1090,82 @@ def main(argv: list[str] | None = None) -> int:
         else AutoModelForCausalLM
     )
     model = model_cls.from_pretrained(args.model, dtype=dtype).to(device)
+    lora_alpha = 0
+    target_modules: list[str] = []
+    if args.lora_rank > 0:
+        try:
+            from peft import LoraConfig, get_peft_model
+        except ImportError as exc:
+            raise RuntimeError("--lora-rank requires the optional peft dependency") from exc
+
+        target_modules = discover_text_linear_targets(model, torch)
+        for parameter in model.parameters():
+            parameter.requires_grad = False
+        del parameter
+        lora_alpha = args.lora_alpha or 2 * args.lora_rank
+        lora_cfg = LoraConfig(
+            r=args.lora_rank,
+            lora_alpha=lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=target_modules,
+            bias="none",
+        )
+        model = get_peft_model(model, lora_cfg)
+
     decoder = extract_decoder(model)
     lm_head = model.get_output_embeddings()
+    if lm_head is None:
+        raise RuntimeError("model does not expose output embeddings / lm_head")
     _set_use_cache_false(model, decoder)
     if args.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         try:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         except TypeError:
             model.gradient_checkpointing_enable()
+        if args.lora_rank > 0:
+            owners = [model, decoder]
+            if hasattr(model, "get_base_model"):
+                owners.insert(1, model.get_base_model())
+            for owner in owners:
+                if hasattr(owner, "enable_input_require_grads"):
+                    with suppress(Exception):
+                        owner.enable_input_require_grads()
+            del owner, owners
 
     trainable_n = 0
     total_n = 0
-    for name, p in model.named_parameters():
-        total_n += p.numel()
-        if any(m in name.lower() for m in VISION_NAME_MARKERS):
-            p.requires_grad = False
-        else:
-            p.requires_grad = True
-            trainable_n += p.numel()
-    print(f"[train] Full-parameter text decoder: trainable={trainable_n/1e6:.1f}M / {total_n/1e6:.1f}M", flush=True)
+    if args.lora_rank > 0:
+        non_lora_trainable: list[str] = []
+        for name, p in model.named_parameters():
+            total_n += p.numel()
+            if any(m in name.lower() for m in VISION_NAME_MARKERS):
+                p.requires_grad = False
+            if p.requires_grad:
+                trainable_n += p.numel()
+                if "lora_" not in name:
+                    non_lora_trainable.append(name)
+        if non_lora_trainable:
+            raise RuntimeError(
+                "non-LoRA parameters are trainable in LoRA mode: "
+                + ",".join(non_lora_trainable[:5])
+            )
+        print(
+            f"[train] LoRA text decoder: r={args.lora_rank} alpha={lora_alpha} "
+            f"dropout={args.lora_dropout} targets={len(target_modules)} "
+            f"trainable_params={trainable_n} ({trainable_n/1e6:.3f}M) / "
+            f"total_params={total_n} ({total_n/1e6:.1f}M)",
+            flush=True,
+        )
+    else:
+        for name, p in model.named_parameters():
+            total_n += p.numel()
+            if any(m in name.lower() for m in VISION_NAME_MARKERS):
+                p.requires_grad = False
+            else:
+                p.requires_grad = True
+                trainable_n += p.numel()
+        print(f"[train] Full-parameter text decoder: trainable={trainable_n/1e6:.1f}M / {total_n/1e6:.1f}M", flush=True)
+    del p
 
     train_ds = DecisionTrainDataset(
         train_samples,
@@ -1161,7 +1300,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # Reload best checkpoint and fit per-primitive temperature calibration
-    best_model = model_cls.from_pretrained(best_dir, dtype=dtype).to(device)
+    if hasattr(model, "to"):
+        model.to("cpu")
+    del model, decoder, lm_head
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    with torch.no_grad():
+        best_model = model_cls.from_pretrained(best_dir, dtype=dtype).to(device)
     best_dec = extract_decoder(best_model)
     best_head = best_model.get_output_embeddings()
     final_val, raw_logits = _evaluate_val(
@@ -1200,6 +1347,9 @@ def main(argv: list[str] | None = None) -> int:
         "val_examples": len(val_ds),
         "micro_batch_size": micro_batch_size,
         "optimizer": args.optimizer,
+        "lora_rank": args.lora_rank,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": args.lora_dropout,
         "max_batch_tokens": args.max_batch_tokens,
         "rlcd_max_samples": args.rlcd_max_samples,
         "causal_batch_parity_max_abs_diff": parity_max_abs_diff,

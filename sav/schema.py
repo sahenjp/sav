@@ -142,6 +142,7 @@ class SystemOneRequest(BaseModel):
     layout: Literal["header", "decider"] = "header"
     repeat_mode: Literal["auto", "never", "always"] = "auto"
     temperature: float | None = None
+    escalation_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("questions")
     @classmethod
@@ -207,6 +208,10 @@ class UsageInfo(BaseModel):
     repeated: bool
     latency_ms: float = Field(ge=0.0)
     attention_mode: str
+    escalated_questions: list[str] | None = None
+    cascade_threshold: float | None = None
+    fast_latency_ms: float | None = None
+    heavy_latency_ms: float | None = None
 
 
 class SystemOneResponse(BaseModel):

@@ -865,3 +865,128 @@ def test_colab_distill_and_train_cpu_microbatch_cli_smoke(tmp_path):
     assert summary["causal_batch_parity_max_abs_diff"] <= 1e-4
     assert (output_dir / "merged" / "config.json").exists()
     assert (output_dir / "merged" / "calibration.json").exists()
+
+
+def test_clean_merged_peft_state_dict_preserves_tied_tensor_storage():
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    class TiedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(4, 2)
+            self.lm_head = torch.nn.Linear(2, 4, bias=False)
+            self.lm_head.weight = self.embed_tokens.weight
+
+    clean_state_dict = trainer._clean_merged_peft_state_dict(TiedModel())
+
+    embed_weight = clean_state_dict["embed_tokens.weight"]
+    lm_head_weight = clean_state_dict["lm_head.weight"]
+    assert embed_weight.data_ptr() == lm_head_weight.data_ptr()
+
+
+def test_colab_distill_and_train_lora_cpu_standalone_merged_checkpoint(tmp_path, monkeypatch, capsys):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+
+    from train import colab_distill_and_train as trainer
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    base_dir = tmp_path / "tiny-base-lora"
+    make_tiny_hf_checkpoint(base_dir)
+    train_file = make_train_file(tmp_path / "train-lora.jsonl")
+    val_file = make_train_file(tmp_path / "val-lora.jsonl")
+    output_dir = tmp_path / "colab-lora-out"
+
+    original_save_standalone = trainer._save_standalone_checkpoint
+    probe_input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    merged_logits_at_save = []
+
+    def capture_merged_logits(model, best_dir, tokenizer):
+        original_save_standalone(model, best_dir, tokenizer)
+        if not hasattr(model, "merge_adapter"):
+            return
+        assert not any(getattr(module, "merged", False) for module in model.modules())
+        was_training = model.training
+        model.eval()
+        model.merge_adapter()
+        try:
+            with torch.no_grad():
+                logits = model.get_base_model()(input_ids=probe_input_ids).logits.detach().cpu().clone()
+            merged_logits_at_save.append(logits)
+        finally:
+            model.unmerge_adapter()
+            model.train(was_training)
+
+    monkeypatch.setattr(trainer, "_save_standalone_checkpoint", capture_merged_logits)
+
+    exit_code = trainer.main(
+        [
+            "--train-dataset",
+            str(train_file),
+            "--val-dataset",
+            str(val_file),
+            "--output-dir",
+            str(output_dir),
+            "--model",
+            str(base_dir),
+            "--lora-rank",
+            "4",
+            "--epochs-sft",
+            "1",
+            "--epochs-rlcd",
+            "1",
+            "--skip-distill",
+            "--lora-dropout",
+            "0",
+            "--max-train-samples",
+            "3",
+            "--max-val-samples",
+            "3",
+            "--rlcd-max-samples",
+            "3",
+            "--micro-batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--max-row-tokens",
+            "512",
+            "--twice-max-tokens",
+            "0",
+            "--no-gradient-checkpointing",
+        ]
+    )
+
+    assert exit_code == 0
+    stdout = capsys.readouterr().out
+    assert "r=4 alpha=8" in stdout
+    assert "trainable_params=4352" in stdout
+
+    merged_dir = output_dir / "merged"
+    assert (merged_dir / "config.json").exists()
+    assert (merged_dir / "model.safetensors").exists()
+    assert (merged_dir / "tokenizer.json").exists()
+    assert (merged_dir / "calibration.json").exists()
+    assert not (merged_dir / "adapter_config.json").exists()
+
+    state_dict = safetensors_torch.load_file(merged_dir / "model.safetensors")
+    assert state_dict
+    assert not any("lora_" in key or "base_layer" in key for key in state_dict)
+
+    summary = json.loads((output_dir / "colab_v1_summary.json").read_text(encoding="utf-8"))
+    assert summary["lora_rank"] == 4
+    assert summary["lora_alpha"] == 8
+    assert summary["micro_batch_size"] == 2
+    assert summary["causal_batch_parity_max_abs_diff"] <= 1e-4
+    assert [item["stage"] for item in summary["history"]] == ["stage1_sft_distill", "stage2_rlcd"]
+
+    assert merged_logits_at_save
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.float32)
+    reloaded.eval()
+    with torch.no_grad():
+        reloaded_logits = reloaded(input_ids=probe_input_ids).logits.cpu()
+    torch.testing.assert_close(reloaded_logits, merged_logits_at_save[-1], rtol=1e-4, atol=1e-4)

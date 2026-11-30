@@ -88,6 +88,108 @@ def test_merge_checkpoints_exact_interpolation_and_dtype_preservation(tmp_path):
         assert torch.equal(merged[key], expected)
 
 
+def test_merge_checkpoints_tied_lm_head_identical_is_omitted(tmp_path):
+    base_dir = tmp_path / "base"
+    ft_dir = tmp_path / "finetuned"
+    out_dir = tmp_path / "merged"
+    embed_key = "model.language_model.embed_tokens.weight"
+    base_embed = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    finetuned_embed = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=torch.float32)
+    _save_checkpoint(base_dir, {embed_key: base_embed})
+    _save_checkpoint(
+        ft_dir,
+        {
+            embed_key: finetuned_embed,
+            "lm_head.weight": finetuned_embed.clone(),
+        },
+    )
+    tied_config = {"tie_word_embeddings": True}
+    (base_dir / "config.json").write_text(
+        json.dumps(tied_config),
+        encoding="utf-8",
+    )
+    (ft_dir / "config.json").write_text(
+        json.dumps(tied_config),
+        encoding="utf-8",
+    )
+
+    summary = merge_checkpoints(base_dir, ft_dir, out_dir, alpha=0.5)
+
+    merged = safetensors_torch.load_file(out_dir / "model.safetensors")
+    assert sorted(merged) == [embed_key]
+    assert summary["merged_keys"] == 1
+    expected_embed = 0.5 * base_embed + 0.5 * finetuned_embed
+    assert torch.equal(merged[embed_key], expected_embed)
+    output_config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert output_config["tie_word_embeddings"] is True
+
+
+def test_merge_checkpoints_tied_lm_head_different_interpolates_against_embedding(tmp_path):
+    base_dir = tmp_path / "base"
+    ft_dir = tmp_path / "finetuned"
+    out_dir = tmp_path / "merged"
+    embed_key = "model.language_model.embed_tokens.weight"
+    base_embed = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    finetuned_embed = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=torch.float32)
+    finetuned_lm_head = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.float32)
+    _save_checkpoint(base_dir, {embed_key: base_embed})
+    _save_checkpoint(
+        ft_dir,
+        {
+            embed_key: finetuned_embed,
+            "lm_head.weight": finetuned_lm_head,
+        },
+    )
+    (base_dir / "config.json").write_text(
+        json.dumps({"text_config": {"tie_word_embeddings": True}}),
+        encoding="utf-8",
+    )
+    (ft_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "tie_word_embeddings": True,
+                "text_config": {"tie_word_embeddings": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merge_checkpoints(base_dir, ft_dir, out_dir, alpha=0.5)
+
+    merged = safetensors_torch.load_file(out_dir / "model.safetensors")
+    assert set(merged) == {embed_key, "lm_head.weight"}
+    expected_embed = 0.5 * base_embed + 0.5 * finetuned_embed
+    expected_lm_head = 0.5 * base_embed + 0.5 * finetuned_lm_head
+    assert torch.equal(merged[embed_key], expected_embed)
+    assert torch.equal(merged["lm_head.weight"], expected_lm_head)
+    output_config = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert output_config["tie_word_embeddings"] is False
+    assert output_config["text_config"]["tie_word_embeddings"] is False
+
+
+def test_merge_checkpoints_missing_lm_head_errors_when_embeddings_untied(tmp_path):
+    base_dir = tmp_path / "base"
+    ft_dir = tmp_path / "finetuned"
+    embed_key = "model.language_model.embed_tokens.weight"
+    base_embed = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    finetuned_embed = torch.tensor([[2.0, 4.0], [6.0, 8.0]], dtype=torch.float32)
+    _save_checkpoint(base_dir, {embed_key: base_embed})
+    _save_checkpoint(
+        ft_dir,
+        {
+            embed_key: finetuned_embed,
+            "lm_head.weight": finetuned_embed.clone(),
+        },
+    )
+    (base_dir / "config.json").write_text(
+        json.dumps({"tie_word_embeddings": False}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(KeyError, match="lm_head.weight"):
+        merge_checkpoints(base_dir, ft_dir, tmp_path / "merged", alpha=0.5)
+
+
 def test_merge_checkpoints_shape_mismatch_errors(tmp_path):
     base_dir = tmp_path / "base"
     ft_dir = tmp_path / "finetuned"

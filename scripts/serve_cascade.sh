@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ---- Fast model (System-1): Sav-0.8B v2 Q8_0 ----
+FAST_GGUF_PATH="${FAST_GGUF_PATH:-$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-q8_0.gguf}"
+if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
+  if [[ -d "$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged" ]]; then
+    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
+  elif [[ -d "$ROOT_DIR/var/models/sav-0.8b-v2/merged" ]]; then
+    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2/merged"
+  else
+    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v1/merged"
+  fi
+fi
+
+# ---- Heavy model (System-2): Sav-2B Q8_0, fallback Q4_K_M ----
+# JevBench-231 measures Q8_0 at 75.32% vs 71.43% for Q4_K_M at nearly identical
+# P50 latency (104.6 ms vs 100.5 ms), so Q8_0 is preferred when present.
+if [[ -z "${HEAVY_GGUF_PATH:-}" ]]; then
+  if [[ -f "$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf" ]]; then
+    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf"
+  elif [[ -f "$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf" ]]; then
+    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf"
+  else
+    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf"
+  fi
+fi
+HEAVY_TOKENIZER_DIR="${HEAVY_TOKENIZER_DIR:-$ROOT_DIR/var/models/sav-2b/merged}"
+
+FAST_LLAMA_PORT="${FAST_LLAMA_PORT:-8081}"
+HEAVY_LLAMA_PORT="${HEAVY_LLAMA_PORT:-8082}"
+API_PORT="${API_PORT:-8000}"
+CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-0.80}"
+NGL="${NGL:-99}"
+CTX_SIZE="${CTX_SIZE:-8192}"
+READY_TIMEOUT_S="${READY_TIMEOUT_S:-30}"
+
+if [[ ! -f "$FAST_GGUF_PATH" ]]; then
+  echo "Fast GGUF file not found: $FAST_GGUF_PATH" >&2
+  exit 1
+fi
+if [[ ! -d "$FAST_TOKENIZER_DIR" ]]; then
+  echo "Fast tokenizer directory not found: $FAST_TOKENIZER_DIR" >&2
+  exit 1
+fi
+if [[ ! -f "$HEAVY_GGUF_PATH" ]]; then
+  echo "Heavy GGUF file not found: $HEAVY_GGUF_PATH" >&2
+  echo "Export Sav-2B (Q8_0 or Q4_K_M) or set HEAVY_GGUF_PATH." >&2
+  exit 1
+fi
+if [[ ! -d "$HEAVY_TOKENIZER_DIR" ]]; then
+  echo "Heavy tokenizer directory not found: $HEAVY_TOKENIZER_DIR" >&2
+  exit 1
+fi
+if [[ "$FAST_LLAMA_PORT" == "$HEAVY_LLAMA_PORT" || "$FAST_LLAMA_PORT" == "$API_PORT" || "$HEAVY_LLAMA_PORT" == "$API_PORT" ]]; then
+  echo "FAST_LLAMA_PORT, HEAVY_LLAMA_PORT, and API_PORT must be distinct (got $FAST_LLAMA_PORT, $HEAVY_LLAMA_PORT, $API_PORT)" >&2
+  exit 1
+fi
+if ! [[ "$CASCADE_THRESHOLD" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]]; then
+  echo "CASCADE_THRESHOLD must be in [0.0, 1.0], got: $CASCADE_THRESHOLD" >&2
+  exit 1
+fi
+if ! [[ "$READY_TIMEOUT_S" =~ ^[0-9]+$ ]] || [[ "$READY_TIMEOUT_S" -lt 1 ]]; then
+  echo "READY_TIMEOUT_S must be a positive integer (seconds), got: $READY_TIMEOUT_S" >&2
+  exit 1
+fi
+
+SERVE_PID=""
+FAST_LLAMA_PID=""
+HEAVY_LLAMA_PID=""
+
+cleanup() {
+  trap - EXIT
+  trap '' INT TERM
+  if [[ -n "$SERVE_PID" ]]; then
+    kill "$SERVE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$FAST_LLAMA_PID" ]]; then
+    kill "$FAST_LLAMA_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$HEAVY_LLAMA_PID" ]]; then
+    kill "$HEAVY_LLAMA_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$SERVE_PID" ]]; then
+    wait "$SERVE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$FAST_LLAMA_PID" ]]; then
+    wait "$FAST_LLAMA_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$HEAVY_LLAMA_PID" ]]; then
+    wait "$HEAVY_LLAMA_PID" 2>/dev/null || true
+  fi
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
+
+llama-server \
+  -m "$FAST_GGUF_PATH" \
+  --host 127.0.0.1 \
+  --port "$FAST_LLAMA_PORT" \
+  -ngl "$NGL" \
+  -c "$CTX_SIZE" \
+  -fa on \
+  --log-disable &
+FAST_LLAMA_PID=$!
+
+llama-server \
+  -m "$HEAVY_GGUF_PATH" \
+  --host 127.0.0.1 \
+  --port "$HEAVY_LLAMA_PORT" \
+  -ngl "$NGL" \
+  -c "$CTX_SIZE" \
+  -fa on \
+  --log-disable &
+HEAVY_LLAMA_PID=$!
+
+wait_healthy() {
+  local name="$1" pid="$2" port="$3"
+  local max_iters=$((READY_TIMEOUT_S * 10))
+  for ((i = 0; i < max_iters; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "$name exited before becoming healthy" >&2
+      return 1
+    fi
+    if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      if kill -0 "$pid" 2>/dev/null; then
+        return 0
+      fi
+      echo "$name exited right after becoming healthy" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  echo "$name did not become healthy within ${READY_TIMEOUT_S}s" >&2
+  return 1
+}
+
+wait_healthy "fast llama-server" "$FAST_LLAMA_PID" "$FAST_LLAMA_PORT"
+wait_healthy "heavy llama-server" "$HEAVY_LLAMA_PID" "$HEAVY_LLAMA_PORT"
+
+"$ROOT_DIR/.venv/bin/sav-serve" \
+  --backend cascade \
+  --model sav-cascade \
+  --fast-llama-url "http://127.0.0.1:${FAST_LLAMA_PORT}" \
+  --fast-tokenizer "$FAST_TOKENIZER_DIR" \
+  --heavy-llama-url "http://127.0.0.1:${HEAVY_LLAMA_PORT}" \
+  --heavy-tokenizer "$HEAVY_TOKENIZER_DIR" \
+  --cascade-threshold "$CASCADE_THRESHOLD" \
+  --host 127.0.0.1 \
+  --port "$API_PORT" &
+SERVE_PID=$!
+
+SERVE_STATUS=0
+wait "$SERVE_PID" || SERVE_STATUS=$?
+exit "$SERVE_STATUS"

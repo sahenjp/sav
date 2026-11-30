@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import time
 from collections.abc import Sequence
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -59,13 +60,16 @@ def create_app(engine: DecisionEngine) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {
+    async def health() -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "status": "ok",
             "model": getattr(engine, "model_name_or_path", "sav-0.8b"),
             "attention_mode": engine.attention_mode,
             "backend": engine.backend,
         }
+        if engine.backend == "cascade":
+            payload["cascade_threshold"] = getattr(engine, "threshold", None)
+        return payload
 
     @app.get("/v1/metrics")
     async def metrics() -> dict[str, float | int]:
@@ -87,7 +91,9 @@ def create_app(engine: DecisionEngine) -> FastAPI:
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Serve the Sav System-1 /v1/systemone API")
-    parser.add_argument("--backend", choices=["mock", "torch", "llamacpp", "loop"], default="mock")
+    parser.add_argument(
+        "--backend", choices=["mock", "torch", "llamacpp", "loop", "cascade"], default="mock"
+    )
     parser.add_argument("--model", default="sav-0.8b")
     parser.add_argument("--attention-mode", choices=["causal", "bidirectional_prompt"], default="causal")
     parser.add_argument("--device", default=None)
@@ -96,9 +102,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--adaptive-threshold", type=float, default=None, help="Adaptive stopper threshold for loop backend")
     parser.add_argument("--llama-url", default="http://127.0.0.1:8081")
     parser.add_argument("--tokenizer", default=None, help="HF tokenizer path for llamacpp backend")
+    parser.add_argument("--fast-llama-url", default="http://127.0.0.1:8081")
+    parser.add_argument("--fast-tokenizer", default=None, help="HF tokenizer path for the cascade fast model")
+    parser.add_argument("--heavy-llama-url", default="http://127.0.0.1:8082")
+    parser.add_argument("--heavy-tokenizer", default=None, help="HF tokenizer path for the cascade heavy model")
+    parser.add_argument("--cascade-threshold", type=float, default=0.80)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
+
+    if not 0.0 <= args.cascade_threshold <= 1.0:
+        parser.error("--cascade-threshold must be between 0.0 and 1.0")
 
     if args.backend == "mock":
         from .engine.mock_engine import MockDecisionEngine
@@ -124,6 +138,33 @@ def main(argv: Sequence[str] | None = None) -> None:
             num_loops=args.num_loops,
             adaptive_threshold=args.adaptive_threshold,
         )
+    elif args.backend == "cascade":
+        from .engine.cascade_engine import CascadeDecisionEngine
+        from .engine.llamacpp_engine import LlamaCppDecisionEngine
+
+        fast_engine = LlamaCppDecisionEngine(
+            args.fast_llama_url,
+            tokenizer_path=args.fast_tokenizer,
+            attention_mode=args.attention_mode,
+        )
+        heavy_engine: LlamaCppDecisionEngine | None = None
+        try:
+            heavy_engine = LlamaCppDecisionEngine(
+                args.heavy_llama_url,
+                tokenizer_path=args.heavy_tokenizer,
+                attention_mode=args.attention_mode,
+            )
+            engine = CascadeDecisionEngine(
+                fast_engine,
+                heavy_engine,
+                threshold=args.cascade_threshold,
+                model_name=args.model,
+            )
+        except Exception:
+            if heavy_engine is not None:
+                heavy_engine.close()
+            fast_engine.close()
+            raise
     else:
         from pathlib import Path
 
@@ -138,4 +179,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     import uvicorn
 
-    uvicorn.run(create_app(engine), host=args.host, port=args.port)
+    try:
+        uvicorn.run(create_app(engine), host=args.host, port=args.port)
+    finally:
+        if hasattr(engine, "close"):
+            engine.close()

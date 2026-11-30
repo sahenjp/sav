@@ -119,7 +119,9 @@ class LlamaCppDecisionEngine(DecisionEngine):
         timeout: float = 30.0,
         max_row_tokens: int = 32768,
         twice_max_tokens: int = 2048,
+        cache_prompt: bool = True,
     ):
+        self.cache_prompt = cache_prompt
         self.base_url = base_url.rstrip("/")
         self.model_name_or_path = tokenizer_path or "llama-server"
         self.client = httpx.Client(base_url=self.base_url, timeout=timeout)
@@ -144,7 +146,7 @@ class LlamaCppDecisionEngine(DecisionEngine):
         return {
             "prompt": list(row.input_ids),
             "n_predict": 1,
-            "cache_prompt": True,
+            "cache_prompt": self.cache_prompt,
             "temperature": 1.0,
             "top_k": 0,
             "top_p": 1.0,

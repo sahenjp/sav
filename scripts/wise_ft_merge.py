@@ -23,6 +23,11 @@ METADATA_FILENAMES = (
     "merges.txt",
 )
 
+TIED_EMBEDDING_KEYS = (
+    "model.language_model.embed_tokens.weight",
+    "model.embed_tokens.weight",
+)
+
 
 def _load_safetensors_dir(path: str | Path) -> dict[str, torch.Tensor]:
     """Load a complete HF safetensors checkpoint directory into one state dict."""
@@ -67,6 +72,35 @@ def _load_safetensors_dir(path: str | Path) -> dict[str, torch.Tensor]:
     return state
 
 
+def _load_tie_word_embeddings(base_path: Path, finetuned_path: Path) -> bool:
+    for checkpoint_dir in (base_path, finetuned_path):
+        config_path = checkpoint_dir / "config.json"
+        if not config_path.is_file():
+            continue
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(config, dict):
+            continue
+        tied = config.get("tie_word_embeddings")
+        if tied is None:
+            text_config = config.get("text_config")
+            if isinstance(text_config, dict):
+                tied = text_config.get("tie_word_embeddings")
+        if tied is not None:
+            return bool(tied)
+    return False
+
+
+def _find_tied_embedding_key(base_state: dict[str, torch.Tensor], shape: torch.Size) -> str | None:
+    for embed_key in TIED_EMBEDDING_KEYS:
+        embed_tensor = base_state.get(embed_key)
+        if embed_tensor is not None and tuple(embed_tensor.shape) == tuple(shape):
+            return embed_key
+    return None
+
+
 def _copy_checkpoint_metadata(finetuned_dir: Path, output_dir: Path) -> list[str]:
     copied: list[str] = []
     for filename in METADATA_FILENAMES:
@@ -75,6 +109,19 @@ def _copy_checkpoint_metadata(finetuned_dir: Path, output_dir: Path) -> list[str
             shutil.copy2(source, output_dir / filename)
             copied.append(filename)
     return copied
+
+
+def _disable_tie_word_embeddings(config_path: Path) -> None:
+    if not config_path.is_file():
+        return
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise TypeError(f"config.json must contain a JSON object: {config_path}")
+    config["tie_word_embeddings"] = False
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        text_config["tie_word_embeddings"] = False
+    config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
 def _remove_stale_output_artifacts(output_dir: Path) -> None:
@@ -100,17 +147,31 @@ def merge_checkpoints(
     base_path = Path(base_dir)
     finetuned_path = Path(finetuned_dir)
     output_path = Path(output_dir)
+    tie_word_embeddings = _load_tie_word_embeddings(base_path, finetuned_path)
     base_state = _load_safetensors_dir(base_path)
     finetuned_state = _load_safetensors_dir(finetuned_path)
     if not finetuned_state:
         raise ValueError(f"fine-tuned checkpoint contains no tensors: {finetuned_path}")
 
     merged: dict[str, torch.Tensor] = {}
+    emitted_fallback_lm_head = False
     for key in sorted(finetuned_state):
-        if key not in base_state:
-            raise KeyError(f"fine-tuned key missing from base checkpoint: {key}")
-        base_tensor = base_state[key]
         finetuned_tensor = finetuned_state[key]
+        if key in base_state:
+            base_tensor = base_state[key]
+        else:
+            embed_key = None
+            if key == "lm_head.weight" and tie_word_embeddings:
+                embed_key = _find_tied_embedding_key(base_state, finetuned_tensor.shape)
+            if embed_key is None:
+                raise KeyError(f"fine-tuned key missing from base checkpoint: {key}")
+            if embed_key in finetuned_state and torch.equal(
+                finetuned_tensor,
+                finetuned_state[embed_key],
+            ):
+                continue
+            base_tensor = base_state[embed_key]
+            emitted_fallback_lm_head = True
         if tuple(base_tensor.shape) != tuple(finetuned_tensor.shape):
             raise ValueError(
                 f"shape mismatch for {key}: base={tuple(base_tensor.shape)} "
@@ -123,6 +184,8 @@ def merge_checkpoints(
     _remove_stale_output_artifacts(output_path)
     save_file(merged, output_path / "model.safetensors", metadata={"format": "pt"})
     copied_metadata = _copy_checkpoint_metadata(finetuned_path, output_path)
+    if emitted_fallback_lm_head:
+        _disable_tie_word_embeddings(output_path / "config.json")
     return {
         "base": str(base_path),
         "finetuned": str(finetuned_path),

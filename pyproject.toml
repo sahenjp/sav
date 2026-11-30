@@ -37,6 +37,7 @@ dev = [
 [project.scripts]
 sav-serve = "sav.server:main"
 sav-eval = "eval.run_eval:main"
+sav-check = "sav.client:main"
 
 [tool.setuptools.packages.find]
 include = ["sav*", "eval*", "data*", "train*"]
