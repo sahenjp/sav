@@ -15,19 +15,59 @@ if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
   fi
 fi
 
-# ---- Heavy model (System-2): Sav-2B Q8_0, fallback Q4_K_M ----
-# JevBench-231 measures Q8_0 at 75.32% vs 71.43% for Q4_K_M at nearly identical
-# P50 latency (104.6 ms vs 100.5 ms), so Q8_0 is preferred when present.
-if [[ -z "${HEAVY_GGUF_PATH:-}" ]]; then
-  if [[ -f "$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf" ]]; then
-    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf"
-  elif [[ -f "$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf" ]]; then
-    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf"
-  else
-    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf"
+# ---- Heavy model (System-2): Sav-4B preferred, Sav-2B fallback ----
+# Sav-4B Q8_0 is the most accurate local heavy artifact. Q5_K_M is next in the
+# default order because it keeps 81.82% JevBench accuracy in a 3.0 GB artifact.
+if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
+  heavy_candidates=(
+    "$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
+    "$ROOT_DIR/var/gguf_4b/sav-4b-q5_k_m.gguf"
+    "$ROOT_DIR/var/gguf_4b/sav-4b-q6_k.gguf"
+    "$ROOT_DIR/var/gguf_4b/sav-4b-q4_k_m.gguf"
+    "$ROOT_DIR/var/gguf_2b/sav-2b-q8_0.gguf"
+    "$ROOT_DIR/var/gguf_2b/sav-2b-q6_k.gguf"
+    "$ROOT_DIR/var/gguf_2b/sav-2b-q5_k_m.gguf"
+    "$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf"
+  )
+  for candidate in "${heavy_candidates[@]}"; do
+    if [[ -f "$candidate" ]]; then
+      HEAVY_GGUF_PATH="$candidate"
+      break
+    fi
+  done
+  if [[ -z "${HEAVY_GGUF_PATH:-}" ]]; then
+    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
   fi
 fi
-HEAVY_TOKENIZER_DIR="${HEAVY_TOKENIZER_DIR:-$ROOT_DIR/var/models/sav-2b/merged}"
+
+heavy_gguf_custom=0
+if [[ -n "${HEAVY_GGUF_PATH+x}" ]]; then
+  heavy_gguf_custom=1
+fi
+
+infer_heavy_tokenizer_dir() {
+  local path_lower
+  path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$path_lower" == *sav-2b* ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  elif [[ "$path_lower" == *sav-4b* ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
+  elif [[ -d "$ROOT_DIR/var/models/sav-4b/merged" ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
+  else
+    printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  fi
+}
+if [[ -z "${HEAVY_TOKENIZER_DIR+x}" ]]; then
+  if [[ "$heavy_gguf_custom" -eq 1 ]]; then
+    heavy_path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$heavy_path_lower" != *sav-4b* && "$heavy_path_lower" != *sav-2b* ]]; then
+      echo "HEAVY_TOKENIZER_DIR must be set explicitly for custom HEAVY_GGUF_PATH: $HEAVY_GGUF_PATH" >&2
+      exit 1
+    fi
+  fi
+  HEAVY_TOKENIZER_DIR="$(infer_heavy_tokenizer_dir)"
+fi
 
 FAST_LLAMA_PORT="${FAST_LLAMA_PORT:-8081}"
 HEAVY_LLAMA_PORT="${HEAVY_LLAMA_PORT:-8082}"
@@ -47,7 +87,7 @@ if [[ ! -d "$FAST_TOKENIZER_DIR" ]]; then
 fi
 if [[ ! -f "$HEAVY_GGUF_PATH" ]]; then
   echo "Heavy GGUF file not found: $HEAVY_GGUF_PATH" >&2
-  echo "Export Sav-2B (Q8_0 or Q4_K_M) or set HEAVY_GGUF_PATH." >&2
+  echo "Export Sav-4B or Sav-2B GGUF, or set HEAVY_GGUF_PATH." >&2
   exit 1
 fi
 if [[ ! -d "$HEAVY_TOKENIZER_DIR" ]]; then

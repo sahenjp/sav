@@ -6,7 +6,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 from fastapi.testclient import TestClient
 
-from sav.engine.mock_engine import MockDecisionEngine
+from sav.engine.llamacpp_engine import LlamaCppDecisionEngine
+from sav.engine.mock_engine import MockDecisionEngine, MockTokenizer
+from sav.layout import CompiledRow
 from sav.server import create_app
 
 
@@ -125,3 +127,44 @@ def test_playground_webui_served_at_root():
     assert "text/html" in response.headers["content-type"]
     assert "Sav-0.8B Local Playground" in response.text
     assert "/v1/systemone" in response.text
+
+
+def test_llamacpp_completion_payload_limits_sampling_to_candidates():
+    engine = LlamaCppDecisionEngine("http://testserver", tokenizer=MockTokenizer())
+    try:
+        rows = [
+            CompiledRow(
+                question_id="noul",
+                kind="noul",
+                option_keys=["no", "yes"],
+                score_values=None,
+                candidate_ids=[10, 11],
+                input_ids=[1, 2],
+                repeated=False,
+            ),
+            CompiledRow(
+                question_id="choice",
+                kind="choice",
+                option_keys=["a", "b", "c", "d"],
+                score_values=None,
+                candidate_ids=[10, 11, 12, 13],
+                input_ids=[1, 2],
+                repeated=False,
+            ),
+        ]
+
+        for row in rows:
+            payload = engine._completion_payload(row)
+            candidate_count = len(row.candidate_ids)
+            assert payload["samplers"] == ["top_k"]
+            assert payload["top_k"] == candidate_count
+            assert payload["n_probs"] == candidate_count
+            assert payload["logit_bias"] == [
+                [token_id, engine.logit_bias_value] for token_id in row.candidate_ids
+            ]
+            assert payload["temperature"] == 1.0
+            assert payload["post_sampling_probs"] is True
+            assert payload["cache_prompt"] is engine.cache_prompt
+            assert payload["n_predict"] == 1
+    finally:
+        engine.close()

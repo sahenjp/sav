@@ -33,6 +33,9 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "ruff>=0.8.0",
 ]
+qlora = [
+    "bitsandbytes>=0.46.0",
+]
 
 [project.scripts]
 sav-serve = "sav.server:main"

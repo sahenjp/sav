@@ -46,6 +46,7 @@ from train.dataset import (
 )
 from train.loss import candidate_decision_loss_torch, order_consistency_kl_torch
 from train.train_local import (
+    LINEAR_TARGET_SUFFIXES,
     VISION_NAME_MARKERS,
     _classification_metrics,
     _set_use_cache_false,
@@ -748,6 +749,74 @@ def _save_standalone_checkpoint(model: Any, best_dir: Path, tokenizer: Any) -> N
     _verify_standalone_checkpoint_loads(best_dir)
 
 
+_QUANTIZED_LINEAR_TYPE_NAMES = {"Linear4bit", "Linear8bitLt"}
+
+
+def _is_lora_target_linear(module: Any) -> bool:
+    return isinstance(module, torch.nn.Linear) or type(module).__name__ in _QUANTIZED_LINEAR_TYPE_NAMES
+
+
+def _find_lora_targets(model: Any) -> list[str]:
+    """Find decoder linear-module names, including bitsandbytes quantized linears."""
+
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    targets: list[str] = []
+    for name, module in base.named_modules():
+        lowered = name.lower()
+        if any(marker in lowered for marker in VISION_NAME_MARKERS):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf in LINEAR_TARGET_SUFFIXES and _is_lora_target_linear(module):
+            targets.append(name)
+    if not targets:
+        raise RuntimeError("no supported text-decoder linear projection modules found for LoRA")
+    return sorted(targets)
+
+
+def _save_qlora_adapter_checkpoint(
+    model: Any, best_dir: Path, tokenizer: Any, meta: dict[str, Any]
+) -> None:
+    """Save only the PEFT adapter (never merged into 4-bit weights) plus tokenizer and metadata."""
+
+    best_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(best_dir)
+    tokenizer.save_pretrained(best_dir)
+    (best_dir / "qlora_meta.json").write_text(
+        json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+    )
+    missing = [
+        name
+        for name in ("adapter_model.safetensors", "adapter_config.json")
+        if not (best_dir / name).exists()
+    ]
+    if missing:
+        raise RuntimeError(f"QLoRA adapter save incomplete at {best_dir}: missing {missing}")
+
+
+def _load_qlora_adapter_state(model: Any, best_dir: Path) -> None:
+    """Restore saved PEFT adapter weights onto the live quantized base model."""
+
+    try:
+        from peft import set_peft_model_state_dict
+        from safetensors.torch import load_file
+    except ImportError as exc:
+        raise RuntimeError("QLoRA adapter reload requires peft and safetensors") from exc
+
+    adapter_path = best_dir / "adapter_model.safetensors"
+    if not adapter_path.exists():
+        raise RuntimeError(f"missing QLoRA adapter checkpoint: {adapter_path}")
+    load_result = set_peft_model_state_dict(model, load_file(adapter_path))
+    unexpected = list(getattr(load_result, "unexpected_keys", None) or [])
+    missing_lora = [
+        key for key in (getattr(load_result, "missing_keys", None) or []) if "lora_" in key
+    ]
+    if unexpected or missing_lora:
+        raise RuntimeError(
+            "QLoRA adapter state dict mismatch: "
+            f"unexpected={unexpected[:5]} missing_lora={missing_lora[:5]}"
+        )
+
+
 def run_stage(
     *,
     stage_name: str,
@@ -773,6 +842,7 @@ def run_stage(
     micro_batch_size: int = 1,
     optimizer_name: str = "adamw",
     max_batch_tokens: int = 0,
+    adapter_meta: dict[str, Any] | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
     if grad_accum < 1:
         raise ValueError("grad_accum must be positive")
@@ -967,7 +1037,10 @@ def run_stage(
         )
         if score > best_score:
             best_score = score
-            _save_standalone_checkpoint(model, best_dir, tokenizer)
+            if adapter_meta is not None:
+                _save_qlora_adapter_checkpoint(model, best_dir, tokenizer, adapter_meta)
+            else:
+                _save_standalone_checkpoint(model, best_dir, tokenizer)
             print(f"[{stage_name}] Saved new best checkpoint -> {best_dir} (score={best_score:.4f})", flush=True)
 
     return best_score, history
@@ -998,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lora-rank", type=int, default=0)
     parser.add_argument("--lora-alpha", type=int, default=0)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument("--qlora-4bit", action="store_true")
     parser.add_argument("--max-row-tokens", type=int, default=3584)
     parser.add_argument("--twice-max-tokens", type=int, default=1536)
     parser.add_argument("--gradient-checkpointing", action="store_true", default=True)
@@ -1022,6 +1096,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--lora-alpha must be non-negative")
     if not 0.0 <= args.lora_dropout <= 1.0:
         parser.error("--lora-dropout must be between 0 and 1")
+    if args.qlora_4bit and args.lora_rank <= 0:
+        parser.error("--qlora-4bit requires --lora-rank > 0")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -1030,6 +1106,8 @@ def main(argv: list[str] | None = None) -> int:
         torch.cuda.manual_seed_all(args.seed)
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if args.qlora_4bit and not device.startswith("cuda"):
+        raise RuntimeError("--qlora-4bit requires a CUDA device")
     dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1089,7 +1167,24 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(cfg, "model_type", None) == "qwen3_5"
         else AutoModelForCausalLM
     )
-    model = model_cls.from_pretrained(args.model, dtype=dtype).to(device)
+    if args.qlora_4bit:
+        try:
+            import bitsandbytes as _bnb  # noqa: F401
+            from transformers import BitsAndBytesConfig
+        except ImportError as exc:
+            raise RuntimeError("--qlora-4bit requires bitsandbytes") from exc
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        print("[train] QLoRA: loading 4-bit NF4 base weights (double-quant, BF16 compute)...", flush=True)
+        model = model_cls.from_pretrained(
+            args.model, quantization_config=bnb_config, device_map={"": 0}
+        )
+    else:
+        model = model_cls.from_pretrained(args.model, dtype=dtype).to(device)
     lora_alpha = 0
     target_modules: list[str] = []
     if args.lora_rank > 0:
@@ -1098,7 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError as exc:
             raise RuntimeError("--lora-rank requires the optional peft dependency") from exc
 
-        target_modules = discover_text_linear_targets(model, torch)
+        target_modules = (
+            _find_lora_targets(model)
+            if args.qlora_4bit
+            else discover_text_linear_targets(model, torch)
+        )
         for parameter in model.parameters():
             parameter.requires_grad = False
         del parameter
@@ -1228,7 +1327,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             micro_batch_size = 1
 
-    best_dir = out_dir / "merged"
+    best_dir = out_dir / "adapter" if args.qlora_4bit else out_dir / "merged"
+    adapter_meta = (
+        {
+            "base_model": args.model,
+            "lora_rank": args.lora_rank,
+            "lora_alpha": lora_alpha,
+            "lora_dropout": args.lora_dropout,
+        }
+        if args.qlora_4bit
+        else None
+    )
     best_score = float("-inf")
     best_score, hist_sft = run_stage(
         stage_name="stage1_sft_distill",
@@ -1253,6 +1362,7 @@ def main(argv: list[str] | None = None) -> int:
         micro_batch_size=micro_batch_size,
         optimizer_name=args.optimizer,
         max_batch_tokens=args.max_batch_tokens,
+        adapter_meta=adapter_meta,
     )
 
     hist_rlcd: list[dict[str, Any]] = []
@@ -1297,20 +1407,27 @@ def main(argv: list[str] | None = None) -> int:
             micro_batch_size=micro_batch_size,
             optimizer_name=args.optimizer,
             max_batch_tokens=args.max_batch_tokens,
+            adapter_meta=adapter_meta,
         )
 
     # Reload best checkpoint and fit per-primitive temperature calibration
-    if hasattr(model, "to"):
-        model.to("cpu")
-    del model, decoder, lm_head
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-    with torch.no_grad():
-        best_model = model_cls.from_pretrained(best_dir, dtype=dtype).to(device)
-    best_dec = extract_decoder(best_model)
-    best_head = best_model.get_output_embeddings()
+    if args.qlora_4bit:
+        _load_qlora_adapter_state(model, best_dir)
+        best_model = model
+        best_dec = decoder
+        best_head = lm_head
+    else:
+        if hasattr(model, "to"):
+            model.to("cpu")
+        del model, decoder, lm_head
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        with torch.no_grad():
+            best_model = model_cls.from_pretrained(best_dir, dtype=dtype).to(device)
+        best_dec = extract_decoder(best_model)
+        best_head = best_model.get_output_embeddings()
     final_val, raw_logits = _evaluate_val(
         best_model,
         best_dec,
@@ -1350,6 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
         "lora_rank": args.lora_rank,
         "lora_alpha": lora_alpha,
         "lora_dropout": args.lora_dropout,
+        "qlora_4bit": args.qlora_4bit,
         "max_batch_tokens": args.max_batch_tokens,
         "rlcd_max_samples": args.rlcd_max_samples,
         "causal_batch_parity_max_abs_diff": parity_max_abs_diff,

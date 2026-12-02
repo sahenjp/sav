@@ -143,19 +143,22 @@ class LlamaCppDecisionEngine(DecisionEngine):
             self.load_calibration_if_present(tokenizer_path)
 
     def _completion_payload(self, row: CompiledRow) -> dict[str, Any]:
+        logit_bias = [[token_id, self.logit_bias_value] for token_id in row.candidate_ids]
+        candidate_count = len(logit_bias)
         return {
             "prompt": list(row.input_ids),
             "n_predict": 1,
             "cache_prompt": self.cache_prompt,
             "temperature": 1.0,
-            "top_k": 0,
+            "samplers": ["top_k"],
+            "top_k": candidate_count,
             "top_p": 1.0,
             "min_p": 0.0,
             "typical_p": 1.0,
             "repeat_penalty": 1.0,
-            "n_probs": max(len(row.candidate_ids), 32),
+            "n_probs": candidate_count,
             "post_sampling_probs": True,
-            "logit_bias": [[token_id, self.logit_bias_value] for token_id in row.candidate_ids],
+            "logit_bias": logit_bias,
         }
 
     def _candidate_logits(self, row: CompiledRow) -> Sequence[float]:

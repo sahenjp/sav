@@ -990,3 +990,134 @@ def test_colab_distill_and_train_lora_cpu_standalone_merged_checkpoint(tmp_path,
     with torch.no_grad():
         reloaded_logits = reloaded(input_ids=probe_input_ids).logits.cpu()
     torch.testing.assert_close(reloaded_logits, merged_logits_at_save[-1], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("lora_rank_args", [[], ["--lora-rank", "0"]])
+def test_qlora_4bit_requires_positive_lora_rank(tmp_path, capsys, lora_rank_args):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    from train import colab_distill_and_train as trainer
+
+    with pytest.raises(SystemExit) as excinfo:
+        trainer.main(
+            [
+                "--train-dataset",
+                str(tmp_path / "train.jsonl"),
+                "--val-dataset",
+                str(tmp_path / "val.jsonl"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--qlora-4bit",
+                *lora_rank_args,
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert "--qlora-4bit requires --lora-rank > 0" in capsys.readouterr().err
+
+
+def test_qlora_adapter_save_and_reload_restores_adapter_weights(tmp_path):
+    torch = pytest.importorskip("torch")
+    peft = pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+
+    from train import colab_distill_and_train as trainer
+
+    tokenizer = make_bytelevel_tokenizer()
+    config = transformers.Qwen2Config(
+        vocab_size=len(tokenizer),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=512,
+        tie_word_embeddings=False,
+        bos_token_id=0,
+        eos_token_id=0,
+        pad_token_id=0,
+    )
+    base = transformers.AutoModelForCausalLM.from_config(config)
+    target_modules = trainer._find_lora_targets(base)
+    assert target_modules
+    model = peft.get_peft_model(
+        base,
+        peft.LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=target_modules,
+            bias="none",
+        ),
+    )
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_" in name:
+                parameter.copy_(torch.randn_like(parameter))
+
+    adapter_dir = tmp_path / "adapter"
+    meta = {"base_model": "tiny-stub", "lora_rank": 4, "lora_alpha": 8, "lora_dropout": 0.0}
+    trainer._save_qlora_adapter_checkpoint(model, adapter_dir, tokenizer, meta)
+
+    assert (adapter_dir / "adapter_model.safetensors").exists()
+    assert (adapter_dir / "adapter_config.json").exists()
+    assert not (adapter_dir / "model.safetensors").exists()
+    saved_meta = json.loads((adapter_dir / "qlora_meta.json").read_text(encoding="utf-8"))
+    assert saved_meta == meta
+
+    original = {
+        name: parameter.detach().clone()
+        for name, parameter in model.named_parameters()
+        if "lora_" in name
+    }
+    assert original
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_" in name:
+                parameter.add_(1.0)
+    assert any(
+        not torch.equal(parameter.detach(), original[name])
+        for name, parameter in model.named_parameters()
+        if "lora_" in name
+    )
+
+    trainer._load_qlora_adapter_state(model, adapter_dir)
+    for name, parameter in model.named_parameters():
+        if "lora_" in name:
+            torch.testing.assert_close(parameter.detach(), original[name])
+
+
+def test_find_lora_targets_matches_linear_and_quantized_linear_modules():
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    class Linear4bit(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(4, 4))
+
+    class Linear8bitLt(torch.nn.Linear):
+        pass
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = Linear4bit()
+            self.k_proj = torch.nn.Linear(4, 4, bias=False)
+            self.v_proj = Linear8bitLt(4, 4, bias=False)
+
+    class VisionTower(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(4, 4, bias=False)
+
+    class ToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = Attention()
+            self.vision_model = VisionTower()
+            self.unrelated = torch.nn.Linear(4, 4, bias=False)
+
+    targets = trainer._find_lora_targets(ToyModel())
+    assert targets == ["self_attn.k_proj", "self_attn.q_proj", "self_attn.v_proj"]
