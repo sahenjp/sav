@@ -28,6 +28,8 @@ class TorchDecisionEngine(DecisionEngine):
         dtype: str | None = None,
         max_row_tokens: int = 32768,
         twice_max_tokens: int = 2048,
+        tta_rotations: int = 0,
+        tta_gate_confidence: float | None = None,
     ):
         try:
             import torch
@@ -87,6 +89,8 @@ class TorchDecisionEngine(DecisionEngine):
             attention_mode=attention_mode,
             max_row_tokens=max_row_tokens,
             twice_max_tokens=twice_max_tokens,
+            tta_rotations=tta_rotations,
+            tta_gate_confidence=tta_gate_confidence,
         )
         self.load_calibration_if_present(model_name_or_path)
 

@@ -15,11 +15,19 @@ if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
   fi
 fi
 
-# ---- Heavy model (System-2): Sav-4B preferred, Sav-2B fallback ----
+# ---- Heavy model (System-2): Sav-4B v2 preferred, Sav-4B/Sav-2B fallback ----
 # Sav-4B Q8_0 is the most accurate local heavy artifact. Q5_K_M is next in the
 # default order because it keeps 81.82% JevBench accuracy in a 3.0 GB artifact.
+heavy_gguf_custom=0
+if [[ -n "${HEAVY_GGUF_PATH+x}" ]]; then
+  heavy_gguf_custom=1
+fi
 if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
   heavy_candidates=(
+    "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q8_0.gguf"
+    "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q5_k_m.gguf"
+    "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q6_k.gguf"
+    "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q4_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
     "$ROOT_DIR/var/gguf_4b/sav-4b-q5_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b/sav-4b-q6_k.gguf"
@@ -40,18 +48,17 @@ if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
   fi
 fi
 
-heavy_gguf_custom=0
-if [[ -n "${HEAVY_GGUF_PATH+x}" ]]; then
-  heavy_gguf_custom=1
-fi
-
 infer_heavy_tokenizer_dir() {
   local path_lower
   path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$path_lower" == *sav-2b* ]]; then
-    printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  if [[ "$path_lower" == *sav-4b-v2* ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v2/merged"
   elif [[ "$path_lower" == *sav-4b* ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
+  elif [[ "$path_lower" == *sav-2b* ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  elif [[ -d "$ROOT_DIR/var/models/sav-4b-v2/merged" ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v2/merged"
   elif [[ -d "$ROOT_DIR/var/models/sav-4b/merged" ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
   else
@@ -61,7 +68,7 @@ infer_heavy_tokenizer_dir() {
 if [[ -z "${HEAVY_TOKENIZER_DIR+x}" ]]; then
   if [[ "$heavy_gguf_custom" -eq 1 ]]; then
     heavy_path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$heavy_path_lower" != *sav-4b* && "$heavy_path_lower" != *sav-2b* ]]; then
+    if [[ "$heavy_path_lower" != *sav-4b-v2* && "$heavy_path_lower" != *sav-4b* && "$heavy_path_lower" != *sav-2b* ]]; then
       echo "HEAVY_TOKENIZER_DIR must be set explicitly for custom HEAVY_GGUF_PATH: $HEAVY_GGUF_PATH" >&2
       exit 1
     fi
@@ -75,6 +82,10 @@ API_PORT="${API_PORT:-8000}"
 CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-0.80}"
 NGL="${NGL:-99}"
 CTX_SIZE="${CTX_SIZE:-8192}"
+HEAVY_CTX_SIZE="${HEAVY_CTX_SIZE:-16384}"
+TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-6000}"
+TTA_ROTATIONS="${TTA_ROTATIONS:-0}"
+TTA_GATE_CONFIDENCE="${TTA_GATE_CONFIDENCE:-}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-30}"
 
 if [[ ! -f "$FAST_GGUF_PATH" ]]; then
@@ -104,6 +115,14 @@ if ! [[ "$CASCADE_THRESHOLD" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]]; then
 fi
 if ! [[ "$READY_TIMEOUT_S" =~ ^[0-9]+$ ]] || [[ "$READY_TIMEOUT_S" -lt 1 ]]; then
   echo "READY_TIMEOUT_S must be a positive integer (seconds), got: $READY_TIMEOUT_S" >&2
+  exit 1
+fi
+if ! [[ "$TWICE_MAX_TOKENS" =~ ^[0-9]+$ ]] || [[ "$TWICE_MAX_TOKENS" -lt 1 ]]; then
+  echo "TWICE_MAX_TOKENS must be a positive integer, got: $TWICE_MAX_TOKENS" >&2
+  exit 1
+fi
+if ! [[ "$TTA_ROTATIONS" =~ ^[0-9]+$ ]]; then
+  echo "TTA_ROTATIONS must be a non-negative integer, got: $TTA_ROTATIONS" >&2
   exit 1
 fi
 
@@ -152,7 +171,7 @@ llama-server \
   --host 127.0.0.1 \
   --port "$HEAVY_LLAMA_PORT" \
   -ngl "$NGL" \
-  -c "$CTX_SIZE" \
+  -c "$HEAVY_CTX_SIZE" \
   -fa on \
   --log-disable &
 HEAVY_LLAMA_PID=$!
@@ -181,16 +200,23 @@ wait_healthy() {
 wait_healthy "fast llama-server" "$FAST_LLAMA_PID" "$FAST_LLAMA_PORT"
 wait_healthy "heavy llama-server" "$HEAVY_LLAMA_PID" "$HEAVY_LLAMA_PORT"
 
-"$ROOT_DIR/.venv/bin/sav-serve" \
-  --backend cascade \
-  --model sav-cascade \
-  --fast-llama-url "http://127.0.0.1:${FAST_LLAMA_PORT}" \
-  --fast-tokenizer "$FAST_TOKENIZER_DIR" \
-  --heavy-llama-url "http://127.0.0.1:${HEAVY_LLAMA_PORT}" \
-  --heavy-tokenizer "$HEAVY_TOKENIZER_DIR" \
-  --cascade-threshold "$CASCADE_THRESHOLD" \
-  --host 127.0.0.1 \
-  --port "$API_PORT" &
+SAV_SERVE_ARGS=(
+  --backend cascade
+  --model sav-cascade
+  --fast-llama-url "http://127.0.0.1:${FAST_LLAMA_PORT}"
+  --fast-tokenizer "$FAST_TOKENIZER_DIR"
+  --heavy-llama-url "http://127.0.0.1:${HEAVY_LLAMA_PORT}"
+  --heavy-tokenizer "$HEAVY_TOKENIZER_DIR"
+  --cascade-threshold "$CASCADE_THRESHOLD"
+  --twice-max-tokens "$TWICE_MAX_TOKENS"
+  --tta-rotations "$TTA_ROTATIONS"
+  --host 127.0.0.1
+  --port "$API_PORT"
+)
+if [[ -n "$TTA_GATE_CONFIDENCE" ]]; then
+  SAV_SERVE_ARGS+=(--tta-gate-confidence "$TTA_GATE_CONFIDENCE")
+fi
+"$ROOT_DIR/.venv/bin/sav-serve" "${SAV_SERVE_ARGS[@]}" &
 SERVE_PID=$!
 
 SERVE_STATUS=0

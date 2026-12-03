@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -67,6 +68,15 @@ def create_app(engine: DecisionEngine) -> FastAPI:
             "attention_mode": engine.attention_mode,
             "backend": engine.backend,
         }
+        config_engine = getattr(engine, "heavy_engine", engine)
+        twice_max_tokens = getattr(config_engine, "twice_max_tokens", None)
+        if twice_max_tokens is None:
+            twice_max_tokens = getattr(getattr(config_engine, "layout", None), "twice_max_tokens", None)
+        tta_rotations = getattr(config_engine, "tta_rotations", None)
+        if twice_max_tokens is not None:
+            payload["twice_max_tokens"] = twice_max_tokens
+        if tta_rotations is not None:
+            payload["tta_rotations"] = tta_rotations
         if engine.backend == "cascade":
             payload["cascade_threshold"] = getattr(engine, "threshold", None)
         return payload
@@ -107,12 +117,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--heavy-llama-url", default="http://127.0.0.1:8082")
     parser.add_argument("--heavy-tokenizer", default=None, help="HF tokenizer path for the cascade heavy model")
     parser.add_argument("--cascade-threshold", type=float, default=0.80)
+    parser.add_argument("--twice-max-tokens", type=int, default=2048)
+    parser.add_argument("--tta-rotations", type=int, default=0)
+    parser.add_argument("--tta-gate-confidence", type=float, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
 
     if not 0.0 <= args.cascade_threshold <= 1.0:
         parser.error("--cascade-threshold must be between 0.0 and 1.0")
+    if args.twice_max_tokens <= 0:
+        parser.error("--twice-max-tokens must be greater than 0")
+    if args.tta_rotations < 0:
+        parser.error("--tta-rotations must be greater than or equal to 0")
+    if args.tta_gate_confidence is not None and (
+        not math.isfinite(args.tta_gate_confidence)
+        or not 0.0 <= args.tta_gate_confidence <= 1.0
+    ):
+        parser.error("--tta-gate-confidence must be between 0.0 and 1.0")
 
     if args.backend == "mock":
         from .engine.mock_engine import MockDecisionEngine
@@ -126,6 +148,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             attention_mode=args.attention_mode,
             device=args.device,
             dtype=args.dtype,
+            twice_max_tokens=args.twice_max_tokens,
+            tta_rotations=args.tta_rotations,
+            tta_gate_confidence=args.tta_gate_confidence,
         )
     elif args.backend == "loop":
         from .engine.loop_engine import SavLoopDecisionEngine
@@ -146,6 +171,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.fast_llama_url,
             tokenizer_path=args.fast_tokenizer,
             attention_mode=args.attention_mode,
+            twice_max_tokens=2048,
+            tta_rotations=0,
+            tta_gate_confidence=None,
         )
         heavy_engine: LlamaCppDecisionEngine | None = None
         try:
@@ -153,6 +181,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.heavy_llama_url,
                 tokenizer_path=args.heavy_tokenizer,
                 attention_mode=args.attention_mode,
+                twice_max_tokens=args.twice_max_tokens,
+                tta_rotations=args.tta_rotations,
+                tta_gate_confidence=args.tta_gate_confidence,
             )
             engine = CascadeDecisionEngine(
                 fast_engine,
@@ -175,6 +206,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.llama_url,
             tokenizer_path=tok_path,
             attention_mode=args.attention_mode,
+            twice_max_tokens=args.twice_max_tokens,
+            tta_rotations=args.tta_rotations,
+            tta_gate_confidence=args.tta_gate_confidence,
         )
 
     import uvicorn

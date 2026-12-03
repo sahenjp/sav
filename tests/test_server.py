@@ -1,15 +1,22 @@
+import inspect
 import sys
 from pathlib import Path
+from typing import ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from fastapi.testclient import TestClient
 
+from sav.engine.base import DecisionEngine
+from sav.engine.cascade_engine import CascadeDecisionEngine
 from sav.engine.llamacpp_engine import LlamaCppDecisionEngine
 from sav.engine.mock_engine import MockDecisionEngine, MockTokenizer
+from sav.engine.torch_engine import TorchDecisionEngine
 from sav.layout import CompiledRow
+from sav.schema import SystemOneRequest
 from sav.server import create_app
+from sav.server import main as server_main
 
 
 def client_with_engine(engine=None):
@@ -80,6 +87,8 @@ def test_health_and_metrics():
         "model": "sav-0.8b",
         "attention_mode": "causal",
         "backend": "mock",
+        "twice_max_tokens": 2048,
+        "tta_rotations": 0,
     }
 
     assert client.post("/v1/systemone", json=valid_payload()).status_code == 200
@@ -168,3 +177,357 @@ def test_llamacpp_completion_payload_limits_sampling_to_candidates():
             assert payload["n_predict"] == 1
     finally:
         engine.close()
+
+
+class PositionBiasDecisionEngine(DecisionEngine):
+    """Test engine combining small per-key evidence with strong position bias."""
+
+    backend = "position-bias"
+
+    def __init__(self, **kwargs):
+        self.tokenizer = MockTokenizer()
+        self.rows_seen = []
+        super().__init__(self.tokenizer, **kwargs)
+
+    def _candidate_logits(self, row):
+        self.rows_seen.append(row)
+        position_bias = [10.0, 0.0, -10.0, 0.0]
+        logits = []
+        for index, key in enumerate(row.option_keys):
+            evidence = 2.0 if key == "c" else 0.0
+            bias = position_bias[index] if index < len(position_bias) else 0.0
+            logits.append(evidence + bias)
+        return logits
+
+
+def tta_request_payload():
+    return {
+        "model": "sav-test",
+        "state": {"text": "context"},
+        "questions": {
+            "pick": {
+                "type": "choice",
+                "instructions": "Pick the correct letter.",
+                "criteria": {"a": "Alpha", "b": "Beta", "c": "Gamma", "d": "Delta"},
+            },
+            "correct": {"type": "noul", "instructions": "Is this correct?"},
+            "quality": {
+                "type": "score",
+                "instructions": "Rate quality.",
+                "criteria": {"0": "bad", "1": "good"},
+            },
+        },
+        "layout": "header",
+        "repeat_mode": "never",
+    }
+
+
+def test_choice_tta_cancels_position_bias_without_rotating_noul_or_score():
+    req = SystemOneRequest.model_validate(tta_request_payload())
+
+    baseline = PositionBiasDecisionEngine(tta_rotations=0)
+    baseline_response = baseline.decide(req)
+    assert baseline_response.answers["pick"].choice == "a"
+
+    engine = PositionBiasDecisionEngine(tta_rotations=1)
+    response = engine.decide(req)
+
+    assert response.answers["pick"].choice == "c"
+    choice_rows = [row for row in engine.rows_seen if row.question_id == "pick"]
+    assert len(choice_rows) == 2
+    assert choice_rows[0].option_keys == ["a", "b", "c", "d"]
+    assert choice_rows[1].option_keys == ["c", "d", "a", "b"]
+    assert [row.question_id for row in engine.rows_seen].count("correct") == 1
+    assert [row.question_id for row in engine.rows_seen].count("quality") == 1
+    assert response.usage.input_tokens == sum(len(row.input_ids) for row in engine.rows_seen)
+    assert response.usage.input_tokens > baseline_response.usage.input_tokens
+
+
+def test_choice_tta_preserves_multi_question_header_context():
+    req = SystemOneRequest.model_validate(
+        {
+            "model": "sav-test",
+            "state": "context",
+            "questions": {
+                "pick": {
+                    "type": "choice",
+                    "instructions": "Pick the correct letter.",
+                    "criteria": {"a": "Alpha", "b": "Beta", "c": "Gamma", "d": "Delta"},
+                },
+                "companion": {
+                    "type": "noul",
+                    "instructions": "Choose the companion option.",
+                },
+            },
+            "layout": "header",
+            "repeat_mode": "never",
+        }
+    )
+    engine = PositionBiasDecisionEngine(tta_rotations=1)
+
+    engine.decide(req)
+
+    rotated_rows = [
+        row
+        for row in engine.rows_seen
+        if row.question_id == "pick" and row.option_keys == ["c", "d", "a", "b"]
+    ]
+    assert len(rotated_rows) == 1
+    prompt = engine.tokenizer.decode(rotated_rows[0].input_ids)
+    assert "Pick the correct letter." in prompt
+    assert "Choose the companion option." in prompt
+    assert (
+        prompt.index("c: Gamma")
+        < prompt.index("d: Delta")
+        < prompt.index("a: Alpha")
+        < prompt.index("b: Beta")
+    )
+
+    companion_rows = [row for row in engine.rows_seen if row.question_id == "companion"]
+    assert len(companion_rows) == 1
+    assert companion_rows[0].option_keys == ["no", "yes"]
+
+
+class FixedChoiceDecisionEngine(DecisionEngine):
+    """Test engine returning configured logits for the unrotated choice row."""
+
+    backend = "fixed-choice"
+
+    def __init__(self, initial_logits, **kwargs):
+        self.tokenizer = MockTokenizer()
+        self.initial_logits = list(initial_logits)
+        self.rows_seen = []
+        super().__init__(self.tokenizer, **kwargs)
+
+    def _candidate_logits(self, row):
+        self.rows_seen.append(row)
+        if row.option_keys == ["a", "b", "c", "d"]:
+            return list(self.initial_logits)
+        return [0.0 for _ in row.option_keys]
+
+
+def single_choice_request():
+    return SystemOneRequest.model_validate(
+        {
+            "model": "sav-test",
+            "state": "context",
+            "questions": {
+                "pick": {
+                    "type": "choice",
+                    "instructions": "Pick one.",
+                    "criteria": {"a": "Alpha", "b": "Beta", "c": "Gamma", "d": "Delta"},
+                }
+            },
+            "layout": "header",
+            "repeat_mode": "never",
+        }
+    )
+
+
+def test_tta_gate_confidence_skips_rotation_when_pass0_is_confident():
+    engine = FixedChoiceDecisionEngine(
+        [10.0, 0.0, 0.0, 0.0],
+        tta_rotations=1,
+        tta_gate_confidence=0.9,
+    )
+
+    response = engine.decide(single_choice_request())
+
+    assert response.answers["pick"].choice == "a"
+    assert len(engine.rows_seen) == 1
+    assert engine.rows_seen[0].option_keys == ["a", "b", "c", "d"]
+
+
+def test_tta_gate_confidence_runs_rotation_when_pass0_is_below_gate():
+    engine = FixedChoiceDecisionEngine(
+        [0.0, 0.0, 0.0, 0.0],
+        tta_rotations=1,
+        tta_gate_confidence=0.9,
+    )
+
+    engine.decide(single_choice_request())
+
+    assert len(engine.rows_seen) == 2
+    assert engine.rows_seen[0].option_keys == ["a", "b", "c", "d"]
+    assert engine.rows_seen[1].option_keys == ["c", "d", "a", "b"]
+
+
+def test_tta_constructor_validation():
+    with pytest.raises(ValueError, match="tta_rotations"):
+        PositionBiasDecisionEngine(tta_rotations=-1)
+
+    for bad_gate in (-0.1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="tta_gate_confidence"):
+            PositionBiasDecisionEngine(tta_rotations=1, tta_gate_confidence=bad_gate)
+
+    for good_gate in (None, 0.0, 1.0):
+        engine = PositionBiasDecisionEngine(tta_rotations=1, tta_gate_confidence=good_gate)
+        assert engine.tta_gate_confidence == good_gate
+
+
+def test_llamacpp_and_torch_constructors_accept_tta_options():
+    engine = LlamaCppDecisionEngine(
+        "http://testserver",
+        tokenizer=MockTokenizer(),
+        twice_max_tokens=123,
+        tta_rotations=3,
+        tta_gate_confidence=0.7,
+    )
+    try:
+        assert engine.layout.twice_max_tokens == 123
+        assert engine.tta_rotations == 3
+        assert engine.tta_gate_confidence == pytest.approx(0.7)
+    finally:
+        engine.close()
+
+    parameters = inspect.signature(TorchDecisionEngine).parameters
+    assert "twice_max_tokens" in parameters
+    assert "tta_rotations" in parameters
+    assert "tta_gate_confidence" in parameters
+
+
+def test_health_reports_twice_max_tokens_and_tta_rotations_when_available():
+    engine = PositionBiasDecisionEngine(twice_max_tokens=123, tta_rotations=2)
+    client = TestClient(create_app(engine))
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["attention_mode"] == "causal"
+    assert body["backend"] == "position-bias"
+    assert body["twice_max_tokens"] == 123
+    assert body["tta_rotations"] == 2
+
+
+def test_health_reports_cascade_heavy_tta_configuration():
+    fast = PositionBiasDecisionEngine(twice_max_tokens=2048, tta_rotations=0)
+    heavy = PositionBiasDecisionEngine(twice_max_tokens=321, tta_rotations=2)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8)
+    client = TestClient(create_app(engine))
+
+    body = client.get("/health").json()
+
+    assert body["backend"] == "cascade"
+    assert body["twice_max_tokens"] == 321
+    assert body["tta_rotations"] == 2
+
+
+def test_server_rejects_invalid_twice_and_tta_flag_values(capsys):
+    invalid_argv = [
+        ["--twice-max-tokens", "0"],
+        ["--twice-max-tokens", "-1"],
+        ["--tta-rotations", "-1"],
+        ["--tta-gate-confidence", "-0.1"],
+        ["--tta-gate-confidence", "1.1"],
+        ["--tta-gate-confidence", "nan"],
+    ]
+    for argv in invalid_argv:
+        with pytest.raises(SystemExit) as exc_info:
+            server_main(argv)
+        assert exc_info.value.code == 2
+
+    error_output = capsys.readouterr().err
+    assert "--twice-max-tokens" in error_output
+    assert "--tta-rotations" in error_output
+    assert "--tta-gate-confidence" in error_output
+
+
+class FakeCliEngine:
+    instances: ClassVar[list] = []
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+        self.backend = "fake-cli"
+        self.attention_mode = kwargs.get("attention_mode", "causal")
+        self.model_name_or_path = args[0] if args else "fake-cli"
+        self.closed = False
+        type(self).instances.append(self)
+
+    def close(self):
+        self.closed = True
+
+
+def test_server_passes_twice_and_tta_flags_to_torch_and_llamacpp(monkeypatch):
+    import uvicorn
+
+    import sav.engine.llamacpp_engine as llamacpp_module
+    import sav.engine.torch_engine as torch_module
+
+    runs = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: runs.append((args, kwargs)))
+    monkeypatch.setattr(torch_module, "TorchDecisionEngine", FakeCliEngine)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+
+    FakeCliEngine.instances = []
+    server_main(
+        [
+            "--backend",
+            "torch",
+            "--twice-max-tokens",
+            "777",
+            "--tta-rotations",
+            "2",
+            "--tta-gate-confidence",
+            "0.4",
+        ]
+    )
+    torch_engine = FakeCliEngine.instances[0]
+    assert torch_engine.kwargs["twice_max_tokens"] == 777
+    assert torch_engine.kwargs["tta_rotations"] == 2
+    assert torch_engine.kwargs["tta_gate_confidence"] == pytest.approx(0.4)
+    assert torch_engine.closed
+
+    FakeCliEngine.instances = []
+    server_main(
+        [
+            "--backend",
+            "llamacpp",
+            "--twice-max-tokens",
+            "778",
+            "--tta-rotations",
+            "3",
+            "--tta-gate-confidence",
+            "0.5",
+        ]
+    )
+    llamacpp_engine = FakeCliEngine.instances[0]
+    assert llamacpp_engine.kwargs["twice_max_tokens"] == 778
+    assert llamacpp_engine.kwargs["tta_rotations"] == 3
+    assert llamacpp_engine.kwargs["tta_gate_confidence"] == pytest.approx(0.5)
+    assert llamacpp_engine.closed
+    assert len(runs) == 2
+
+
+def test_server_cascade_applies_tta_flags_only_to_heavy_engine(monkeypatch):
+    import uvicorn
+
+    import sav.engine.llamacpp_engine as llamacpp_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(
+        [
+            "--backend",
+            "cascade",
+            "--twice-max-tokens",
+            "777",
+            "--tta-rotations",
+            "2",
+            "--tta-gate-confidence",
+            "0.4",
+        ]
+    )
+
+    fast_engine, heavy_engine = FakeCliEngine.instances
+    assert fast_engine.kwargs["twice_max_tokens"] == 2048
+    assert fast_engine.kwargs["tta_rotations"] == 0
+    assert fast_engine.kwargs["tta_gate_confidence"] is None
+    assert heavy_engine.kwargs["twice_max_tokens"] == 777
+    assert heavy_engine.kwargs["tta_rotations"] == 2
+    assert heavy_engine.kwargs["tta_gate_confidence"] == pytest.approx(0.4)
+    assert fast_engine.closed and heavy_engine.closed

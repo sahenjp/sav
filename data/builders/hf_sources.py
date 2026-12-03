@@ -494,7 +494,6 @@ def load_civil_comments(
                     state={
                         "content": text,
                         "moderation_dimension": dimension,
-                        "human_rater_fraction": round(probability, 6),
                     },
                     question=(
                         "Does this comment require moderation intervention for the indicated "
@@ -519,11 +518,9 @@ def load_civil_comments(
                 id=f"hf-civil-comments-score-{row_index:06d}",
                 state={
                     "content": text,
-                    "max_human_rater_fraction": round(score_probability, 6),
                 },
                 question=(
-                    "Rate the moderation severity of this comment on the 0-3 ordinal "
-                    "rubric using the human rater evidence."
+                    "Rate the moderation severity of this comment on the 0-3 ordinal rubric."
                 ),
                 type="score",
                 criteria=dict(CIVIL_SCORE_CRITERIA),
@@ -1102,6 +1099,374 @@ def load_jmteb_livedoor(
     return samples
 
 
+MMLU_PRO_QUESTIONS = (
+    "Select the single best answer to the question.",
+    "Which option correctly answers this question?",
+    "Choose the most accurate answer from the options.",
+)
+
+
+def load_mmlu_pro(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``TIGER-Lab/MMLU-Pro`` validation rows as multi-step choice reasoning samples.
+
+    The benchmark ``test`` split is prohibited here to avoid benchmark leakage.
+    """
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("TIGER-Lab/MMLU-Pro", split="validation", streaming=True)
+    source = "hf:TIGER-Lab/MMLU-Pro"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        question_text = _clean_text(row.get("question"), max_chars=2000)
+        options = row.get("options")
+        try:
+            answer_index = int(row.get("answer_index"))
+        except (TypeError, ValueError):
+            continue
+        category = _clean_text(row.get("category"), max_chars=200) or "unknown"
+        if not question_text or not isinstance(options, list) or not options:
+            continue
+        criteria: dict[str, str] = {}
+        for index, option in enumerate(options):
+            if index >= 10:
+                break
+            text = _clean_text(option, max_chars=600)
+            if text:
+                criteria[chr(65 + index)] = text
+        hard_label = chr(65 + answer_index)
+        if len(criteria) < 2 or hard_label not in criteria:
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-mmlu-pro-{row_index:06d}",
+                state={"category": category, "question": question_text},
+                question=MMLU_PRO_QUESTIONS[row_index % len(MMLU_PRO_QUESTIONS)],
+                type="choice",
+                criteria=criteria,
+                hard_label=hard_label,
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="TIGER-Lab/MMLU-Pro validation split",
+            )
+        )
+    return samples
+
+
+def load_race_high(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``ehovy/race`` high-school reading comprehension train rows."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("ehovy/race", "high", split="train", streaming=True)
+    source = "hf:ehovy/race:high"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        article = _clean_text(row.get("article"), max_chars=5500)
+        question_text = _clean_text(row.get("question"), max_chars=1000)
+        options = row.get("options")
+        answer = str(row.get("answer") or "").strip().upper()
+        if not article or not question_text or not isinstance(options, list) or len(options) != 4:
+            continue
+        criteria = {}
+        for index, option in enumerate(options):
+            text = _clean_text(option, max_chars=600)
+            if text:
+                criteria[chr(65 + index)] = text
+        if len(criteria) != 4 or answer not in criteria:
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-race-high-{row_index:06d}",
+                state={"article": article, "question": question_text},
+                question="Read the article carefully and select the best answer to the question.",
+                type="choice",
+                criteria=criteria,
+                hard_label=answer,
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="RACE high school train reading comprehension",
+            )
+        )
+    return samples
+
+
+def load_reclor(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``tasksource/reclor`` logical reasoning train rows."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("tasksource/reclor", split="train", streaming=True)
+    source = "hf:tasksource/reclor"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        context = _clean_text(row.get("context"), max_chars=2400)
+        question_text = _clean_text(row.get("question"), max_chars=1000)
+        answers = row.get("answers")
+        try:
+            label_index = int(row.get("label"))
+        except (TypeError, ValueError):
+            continue
+        if not context or not question_text or not isinstance(answers, list) or len(answers) != 4:
+            continue
+        criteria = {}
+        for index, option in enumerate(answers):
+            text = _clean_text(option, max_chars=600)
+            if text:
+                criteria[chr(65 + index)] = text
+        hard_label = chr(65 + label_index)
+        if len(criteria) != 4 or hard_label not in criteria:
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-reclor-{row_index:06d}",
+                state={"context": context, "question": question_text},
+                question="Use logical reasoning on the context to select the best answer.",
+                type="choice",
+                criteria=criteria,
+                hard_label=hard_label,
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="ReClor train logical reasoning",
+            )
+        )
+    return samples
+
+
+ANLI_LABELS = {0: "entailment", 1: "neutral", 2: "contradiction"}
+ANLI_TRAIN_SPLITS = ("train_r1", "train_r2")
+
+
+def load_anli(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``facebook/anli`` train_r1/train_r2 rows (round 3 is reserved for OOD eval)."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    samples: list[DecisionSample] = []
+    for split_index, split in enumerate(ANLI_TRAIN_SPLITS):
+        if len(samples) >= max_samples_per_source:
+            break
+        dataset = loader("facebook/anli", split=split, streaming=True)
+        source = f"hf:facebook/anli:{split}"
+        remaining_splits = len(ANLI_TRAIN_SPLITS) - split_index
+        quota = max(1, (max_samples_per_source - len(samples)) // remaining_splits)
+        split_count = 0
+        for row_index, row in enumerate(_iter_rows(dataset, seed + split_index * 17)):
+            if split_count >= quota or len(samples) >= max_samples_per_source:
+                break
+            premise = _clean_text(row.get("premise"), max_chars=2400)
+            hypothesis = _clean_text(row.get("hypothesis"), max_chars=1000)
+            try:
+                label_index = int(row.get("label"))
+            except (TypeError, ValueError):
+                continue
+            label = ANLI_LABELS.get(label_index)
+            if not premise or not hypothesis or label is None:
+                continue
+            samples.append(
+                DecisionSample(
+                    id=f"hf-anli-{split}-{row_index:06d}",
+                    state={"premise": premise, "hypothesis": hypothesis},
+                    question=(
+                        "Classify the premise-hypothesis relationship as entailment, "
+                        "neutral, or contradiction."
+                    ),
+                    type="choice",
+                    criteria=dict(NLI_CRITERIA),
+                    hard_label=label,
+                    slice="general_reasoning_nli",
+                    lang="en",
+                    source=source,
+                    notes=f"ANLI {split} adversarial NLI",
+                )
+            )
+            split_count += 1
+    return samples
+
+
+def load_strategyqa(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``ChilleD/StrategyQA`` implicit multi-step yes/no reasoning rows."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("ChilleD/StrategyQA", split="train", streaming=True)
+    source = "hf:ChilleD/StrategyQA"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        question_text = _clean_text(row.get("question"), max_chars=1000)
+        answer = row.get("answer")
+        if not question_text or not isinstance(answer, bool):
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-strategyqa-{row_index:06d}",
+                state={"question": question_text},
+                question=(
+                    "Reason step by step over the implicit facts required, then decide: "
+                    "is the answer to the question yes?"
+                ),
+                type="noul",
+                hard_label="yes" if answer else "no",
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="ChilleD/StrategyQA train implicit multi-step reasoning",
+            )
+        )
+    return samples
+
+
+def load_sciq(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``allenai/sciq`` rows with deterministically shuffled 4-way options."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("allenai/sciq", split="train", streaming=True)
+    source = "hf:allenai/sciq"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        question_text = _clean_text(row.get("question"), max_chars=1200)
+        correct = _clean_text(row.get("correct_answer"), max_chars=400)
+        distractors = [
+            _clean_text(row.get(f"distractor{index}"), max_chars=400) for index in range(1, 4)
+        ]
+        if not question_text or not correct or any(not distractor for distractor in distractors):
+            continue
+        options = [correct, *distractors]
+        random.Random(f"sciq:{seed}:{row_index}").shuffle(options)
+        criteria = {chr(65 + index): option for index, option in enumerate(options)}
+        hard_label = chr(65 + options.index(correct))
+        support = _clean_text(row.get("support"), max_chars=2400)
+        state: dict[str, str] = {"question": question_text}
+        if support:
+            state = {"support": support, "question": question_text}
+        samples.append(
+            DecisionSample(
+                id=f"hf-sciq-{row_index:06d}",
+                state=state,
+                question="Select the correct answer to the science question.",
+                type="choice",
+                criteria=criteria,
+                hard_label=hard_label,
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="allenai/sciq train with shuffled options",
+            )
+        )
+    return samples
+
+
+def load_winogrande(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load ``allenai/winogrande`` winogrande_xl binary fill-in-the-blank rows."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader("allenai/winogrande", "winogrande_xl", split="train", streaming=True)
+    source = "hf:allenai/winogrande:winogrande_xl"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        sentence = _clean_text(row.get("sentence"), max_chars=1200)
+        option1 = _clean_text(row.get("option1"), max_chars=300)
+        option2 = _clean_text(row.get("option2"), max_chars=300)
+        answer = str(row.get("answer") or "").strip()
+        if not sentence or not option1 or not option2 or answer not in {"1", "2"}:
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-winogrande-{row_index:06d}",
+                state={"sentence": sentence},
+                question="Which option correctly fills in the blank in the sentence?",
+                type="choice",
+                criteria={"option1": option1, "option2": option2},
+                hard_label=f"option{answer}",
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="winogrande_xl train commonsense coreference",
+            )
+        )
+    return samples
+
+
+def load_paws_en(
+    max_samples_per_source: int = 400,
+    seed: int = 42,
+    load_dataset_fn: LoadDatasetFn | None = None,
+) -> list[DecisionSample]:
+    """Load English paraphrase equivalence decisions from ``google-research-datasets/paws``."""
+
+    loader = load_dataset_fn or _import_load_dataset()
+    dataset = loader(
+        "google-research-datasets/paws", "labeled_final", split="train", streaming=True
+    )
+    source = "hf:google-research-datasets/paws:labeled_final"
+    samples: list[DecisionSample] = []
+    for row_index, row in enumerate(_iter_rows(dataset, seed)):
+        if len(samples) >= max_samples_per_source:
+            break
+        s1 = _clean_text(row.get("sentence1"), max_chars=1200)
+        s2 = _clean_text(row.get("sentence2"), max_chars=1200)
+        try:
+            label = int(row.get("label"))
+        except (TypeError, ValueError):
+            continue
+        if not s1 or not s2 or label not in {0, 1}:
+            continue
+        samples.append(
+            DecisionSample(
+                id=f"hf-paws-en-{row_index:06d}",
+                state={"sentence1": s1, "sentence2": s2},
+                question=(
+                    "Are the two sentences paraphrases of each other with the same meaning?"
+                ),
+                type="noul",
+                hard_label="yes" if label == 1 else "no",
+                slice="general_reasoning_nli",
+                lang="en",
+                source=source,
+                notes="PAWS labeled_final English train paraphrase equivalence",
+            )
+        )
+    return samples
+
+
 SOURCE_LOADERS: dict[str, Callable[..., list[DecisionSample]]] = {
     "deepset/prompt-injections": load_prompt_injections,
     "xTRam1/safe-guard-prompt-injection": load_safe_guard_prompt_injection,
@@ -1121,6 +1486,13 @@ SOURCE_LOADERS: dict[str, Callable[..., list[DecisionSample]]] = {
     "sbintuitions/JMTEB:livedoor_news": load_jmteb_livedoor,
     "JGLUE/JNLI": load_jglue_jnli,
     "JGLUE/JCommonsenseQA": load_jcommonsenseqa,
+    "ehovy/race:high": load_race_high,
+    "tasksource/reclor": load_reclor,
+    "facebook/anli": load_anli,
+    "ChilleD/StrategyQA": load_strategyqa,
+    "allenai/sciq": load_sciq,
+    "allenai/winogrande:winogrande_xl": load_winogrande,
+    "google-research-datasets/paws:labeled_final": load_paws_en,
 }
 
 

@@ -717,7 +717,10 @@ def _verify_standalone_checkpoint_loads(best_dir: Path) -> None:
         else AutoModelForCausalLM
     )
     try:
-        probe = model_cls.from_pretrained(best_dir, device_map="meta")
+        try:
+            probe = model_cls.from_pretrained(best_dir, device_map="meta", use_kernels=False)
+        except TypeError:
+            probe = model_cls.from_pretrained(best_dir, device_map="meta")
     except Exception as exc:
         raise RuntimeError(f"standalone checkpoint failed plain AutoModel load verification: {best_dir}") from exc
     del probe
@@ -817,6 +820,29 @@ def _load_qlora_adapter_state(model: Any, best_dir: Path) -> None:
         )
 
 
+def _anchor_kl_loss(
+    student_logits: torch.Tensor,
+    base_logits: torch.Tensor,
+    *,
+    hard_index: int | None = None,
+    mode: str = "all",
+) -> torch.Tensor:
+    """KL(base || student) anchor against the no-adapter base model distribution."""
+
+    if mode not in ("all", "correct_only"):
+        raise ValueError(f"unsupported anchor KL mode: {mode}")
+    detached_base = base_logits.detach().float()
+    p_ref = torch.softmax(detached_base, dim=0)
+    log_p_ref = torch.log_softmax(detached_base, dim=0)
+    log_p_stu = torch.log_softmax(student_logits.float(), dim=0)
+    kl = torch.clamp(torch.sum(p_ref * (log_p_ref - log_p_stu)), min=0.0)
+    if mode == "correct_only":
+        base_hard_index = int(torch.argmax(detached_base).item())
+        if hard_index is None or base_hard_index != int(hard_index):
+            return student_logits.new_tensor(0.0)
+    return kl
+
+
 def run_stage(
     *,
     stage_name: str,
@@ -843,11 +869,19 @@ def run_stage(
     optimizer_name: str = "adamw",
     max_batch_tokens: int = 0,
     adapter_meta: dict[str, Any] | None = None,
+    anchor_kl_weight: float = 0.0,
+    anchor_kl_mode: str = "all",
 ) -> tuple[float, list[dict[str, Any]]]:
     if grad_accum < 1:
         raise ValueError("grad_accum must be positive")
     micro_batch_size = max(1, int(micro_batch_size))
     max_batch_tokens = max(0, int(max_batch_tokens))
+    if anchor_kl_weight < 0.0:
+        raise ValueError("anchor_kl_weight must be non-negative")
+    if anchor_kl_mode not in ("all", "correct_only"):
+        raise ValueError(f"unsupported anchor KL mode: {anchor_kl_mode}")
+    if anchor_kl_weight > 0.0 and not hasattr(model, "disable_adapter"):
+        raise ValueError("--anchor-kl-weight requires a PEFT LoRA model with disable_adapter()")
     pad_token_id = _valid_pad_token_id(
         [
             getattr(tokenizer, "pad_token_id", None),
@@ -888,7 +922,9 @@ def run_stage(
         return max(1, end - start)
 
     def losses_for_part(
-        examples: list[CompiledTrainingExample], logits_rows: list[torch.Tensor]
+        examples: list[CompiledTrainingExample],
+        logits_rows: list[torch.Tensor],
+        base_logits_rows: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         losses: list[torch.Tensor] = []
         order_positions: list[int] = []
@@ -905,6 +941,13 @@ def run_stage(
             if logit_l2_weight > 0:
                 centered = logits - logits.mean()
                 loss = loss + logit_l2_weight * centered.pow(2).mean()
+            if base_logits_rows is not None:
+                loss = loss + anchor_kl_weight * _anchor_kl_loss(
+                    logits,
+                    base_logits_rows[position],
+                    hard_index=example.hard_index,
+                    mode=anchor_kl_mode,
+                )
             losses.append(loss)
             if (
                 order_kl_weight > 0
@@ -968,6 +1011,17 @@ def run_stage(
                     part = batch_examples[offset : offset + capacity]
                     offset += len(part)
 
+                    base_logits_rows = None
+                    if anchor_kl_weight > 0.0:
+                        with torch.no_grad(), model.disable_adapter():
+                            base_logits_rows = _forward_candidate_logits_batch(
+                                decoder,
+                                lm_head,
+                                [example.input_ids for example in part],
+                                [example.candidate_ids for example in part],
+                                device,
+                                int(pad_token_id),
+                            )
                     logits_rows = _forward_candidate_logits_batch(
                         decoder,
                         lm_head,
@@ -976,7 +1030,7 @@ def run_stage(
                         device,
                         int(pad_token_id),
                     )
-                    losses = losses_for_part(part, logits_rows)
+                    losses = losses_for_part(part, logits_rows, base_logits_rows)
                     scaled_loss = torch.stack([loss / group_size for loss in losses]).sum()
                     scaled_loss.backward()
 
@@ -1080,6 +1134,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lambda-brier", type=float, default=0.45)
     parser.add_argument("--order-kl-weight", type=float, default=0.15)
     parser.add_argument("--logit-l2", type=float, default=0.003)
+    parser.add_argument("--anchor-kl-weight", type=float, default=0.0)
+    parser.add_argument("--anchor-kl-mode", choices=("all", "correct_only"), default="all")
+    parser.add_argument("--train-max-row-tokens", type=int, default=None)
+    parser.add_argument("--train-twice-max-tokens", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     if args.micro_batch_size < 0:
@@ -1094,8 +1152,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--lora-rank must be non-negative")
     if args.lora_alpha < 0:
         parser.error("--lora-alpha must be non-negative")
-    if not 0.0 <= args.lora_dropout <= 1.0:
-        parser.error("--lora-dropout must be between 0 and 1")
+    if not 0.0 <= args.lora_dropout < 1.0:
+        parser.error("--lora-dropout must satisfy 0.0 <= value < 1.0")
+    if args.anchor_kl_weight < 0.0:
+        parser.error("--anchor-kl-weight must be non-negative")
     if args.qlora_4bit and args.lora_rank <= 0:
         parser.error("--qlora-4bit requires --lora-rank > 0")
 
@@ -1266,13 +1326,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[train] Full-parameter text decoder: trainable={trainable_n/1e6:.1f}M / {total_n/1e6:.1f}M", flush=True)
     del p
 
+    train_max_row_tokens = (
+        args.max_row_tokens if args.train_max_row_tokens is None else args.train_max_row_tokens
+    )
+    train_twice_max_tokens = (
+        args.twice_max_tokens if args.train_twice_max_tokens is None else args.train_twice_max_tokens
+    )
     train_ds = DecisionTrainDataset(
         train_samples,
         tokenizer,
         layout="header",
         repeat_mode="auto",
-        max_row_tokens=args.max_row_tokens,
-        twice_max_tokens=args.twice_max_tokens,
+        max_row_tokens=train_max_row_tokens,
+        twice_max_tokens=train_twice_max_tokens,
         permute_choices=True,
         include_order_pair=args.order_kl_weight > 0,
         seed=args.seed,
@@ -1282,8 +1348,8 @@ def main(argv: list[str] | None = None) -> int:
         tokenizer,
         layout="header",
         repeat_mode="auto",
-        max_row_tokens=args.max_row_tokens,
-        twice_max_tokens=args.twice_max_tokens,
+        max_row_tokens=train_max_row_tokens,
+        twice_max_tokens=train_twice_max_tokens,
         permute_choices=False,
         include_order_pair=False,
         seed=args.seed,
@@ -1363,6 +1429,8 @@ def main(argv: list[str] | None = None) -> int:
         optimizer_name=args.optimizer,
         max_batch_tokens=args.max_batch_tokens,
         adapter_meta=adapter_meta,
+        anchor_kl_weight=args.anchor_kl_weight,
+        anchor_kl_mode=args.anchor_kl_mode,
     )
 
     hist_rlcd: list[dict[str, Any]] = []
@@ -1377,8 +1445,8 @@ def main(argv: list[str] | None = None) -> int:
             tokenizer,
             layout="header",
             repeat_mode="auto",
-            max_row_tokens=args.max_row_tokens,
-            twice_max_tokens=args.twice_max_tokens,
+            max_row_tokens=train_max_row_tokens,
+            twice_max_tokens=train_twice_max_tokens,
             permute_choices=True,
             include_order_pair=True,
             seed=args.seed + 99,
@@ -1408,6 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
             optimizer_name=args.optimizer,
             max_batch_tokens=args.max_batch_tokens,
             adapter_meta=adapter_meta,
+            anchor_kl_weight=args.anchor_kl_weight,
+            anchor_kl_mode=args.anchor_kl_mode,
         )
 
     # Reload best checkpoint and fit per-primitive temperature calibration
@@ -1467,6 +1537,10 @@ def main(argv: list[str] | None = None) -> int:
         "lora_rank": args.lora_rank,
         "lora_alpha": lora_alpha,
         "lora_dropout": args.lora_dropout,
+        "anchor_kl_weight": args.anchor_kl_weight,
+        "anchor_kl_mode": args.anchor_kl_mode,
+        "train_max_row_tokens": train_max_row_tokens,
+        "train_twice_max_tokens": train_twice_max_tokens,
         "qlora_4bit": args.qlora_4bit,
         "max_batch_tokens": args.max_batch_tokens,
         "rlcd_max_samples": args.rlcd_max_samples,

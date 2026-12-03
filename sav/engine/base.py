@@ -12,11 +12,13 @@ from ..layout import CompiledRow, DecisionLayout
 from ..schema import (
     AnswerSpec,
     ChoiceAnswer,
+    ChoiceQuestion,
     NoulAnswer,
     ScoreAnswer,
     SystemOneRequest,
     SystemOneResponse,
     UsageInfo,
+    criteria_entries,
 )
 
 
@@ -116,10 +118,24 @@ class DecisionEngine(ABC):
         attention_mode: Literal["causal", "bidirectional_prompt"] = "causal",
         max_row_tokens: int = 32768,
         twice_max_tokens: int = 2048,
+        tta_rotations: int = 0,
+        tta_gate_confidence: float | None = None,
     ):
         if attention_mode not in ("causal", "bidirectional_prompt"):
             raise ValueError(f"unsupported attention_mode: {attention_mode!r}")
+        if tta_rotations < 0:
+            raise ValueError(f"tta_rotations must be non-negative, got {tta_rotations!r}")
+        if tta_gate_confidence is not None:
+            gate = float(tta_gate_confidence)
+            if not math.isfinite(gate) or not 0.0 <= gate <= 1.0:
+                raise ValueError(
+                    f"tta_gate_confidence must be finite and in [0.0, 1.0], got {tta_gate_confidence!r}"
+                )
+            tta_gate_confidence = gate
         self.attention_mode = attention_mode
+        self.twice_max_tokens = twice_max_tokens
+        self.tta_rotations = tta_rotations
+        self.tta_gate_confidence = tta_gate_confidence
         self.default_temperatures = dict(type(self).default_temperatures)
         self.bucket_temperatures: dict[str, float] = {}
         self.layout = DecisionLayout(
@@ -165,16 +181,92 @@ class DecisionEngine(ABC):
                 return self.bucket_temperatures[bucket]
         return self.default_temperatures[kind]
 
+    @staticmethod
+    def _mean_center(logits: Sequence[float]) -> list[float]:
+        mean = math.fsum(float(logit) for logit in logits) / len(logits)
+        return [float(logit) - mean for logit in logits]
+
+    def _rotation_shifts(self, num_options: int) -> list[int]:
+        if self.tta_rotations == 1:
+            return [0, max(1, num_options // 2)]
+        n_passes = min(num_options, self.tta_rotations + 1)
+        return sorted({(index * num_options) // n_passes for index in range(n_passes)})
+
+    @staticmethod
+    def _rotated_choice_request(
+        req: SystemOneRequest,
+        row: CompiledRow,
+        shift: int,
+    ) -> SystemOneRequest:
+        question = req.questions[row.question_id]
+        if not isinstance(question, ChoiceQuestion):
+            raise TypeError(f"question {row.question_id!r} is not a choice question")
+        text_by_key = dict(criteria_entries(question.criteria))
+        rotated_keys = row.option_keys[shift:] + row.option_keys[:shift]
+        rotated_criteria = {key: text_by_key[key] for key in rotated_keys}
+        rotated_question = ChoiceQuestion(
+            instructions=question.instructions,
+            criteria=rotated_criteria,
+        )
+        updated_questions = dict(req.questions)
+        updated_questions[row.question_id] = rotated_question
+        return req.model_copy(update={"questions": updated_questions})
+
+    def _choice_tta_logits(
+        self,
+        req: SystemOneRequest,
+        row: CompiledRow,
+        logits_0: Sequence[float],
+        temperature: float,
+    ) -> tuple[Sequence[float], int]:
+        probabilities_0 = softmax_temperature(logits_0, temperature=temperature)
+        if self.tta_gate_confidence is not None and max(probabilities_0) >= self.tta_gate_confidence:
+            return logits_0, 0
+
+        num_options = len(row.option_keys)
+        pass_logits = [self._mean_center(logits_0)]
+        extra_input_tokens = 0
+        for shift in self._rotation_shifts(num_options)[1:]:
+            rotated_req = self._rotated_choice_request(req, row, shift)
+            rotated_rows, _ = self.layout.compile_request(rotated_req)
+            rotated_row = next(
+                (compiled_row for compiled_row in rotated_rows if compiled_row.question_id == row.question_id),
+                None,
+            )
+            if rotated_row is None:
+                raise RuntimeError("rotated choice request did not compile the target row")
+            extra_input_tokens += len(rotated_row.input_ids)
+            rotated_logits = list(self._candidate_logits(rotated_row))
+            if len(rotated_logits) != num_options:
+                raise ValueError(
+                    f"expected {num_options} rotated candidate logits for {row.question_id!r}, "
+                    f"got {len(rotated_logits)}"
+                )
+            unrotated = [rotated_logits[(index - shift) % num_options] for index in range(num_options)]
+            pass_logits.append(self._mean_center(unrotated))
+
+        num_passes = len(pass_logits)
+        averaged = [
+            math.fsum(pass_values[index] for pass_values in pass_logits) / num_passes
+            for index in range(num_options)
+        ]
+        return averaged, extra_input_tokens
+
     def decide(self, req: SystemOneRequest) -> SystemOneResponse:
         started = time.perf_counter()
         rows, meta = self.layout.compile_request(req)
         answers = {}
+        extra_input_tokens = 0
         for row in rows:
+            temperature = self.temperature_for(req, row.kind, len(row.option_keys))
             logits = self._candidate_logits(row)
+            if self.tta_rotations > 0 and row.kind == "choice" and len(row.option_keys) >= 2:
+                logits, rotated_tokens = self._choice_tta_logits(req, row, logits, temperature)
+                extra_input_tokens += rotated_tokens
             answers[row.question_id] = logits_to_answer(
                 row,
                 logits,
-                temperature=self.temperature_for(req, row.kind, len(row.option_keys)),
+                temperature=temperature,
             )
 
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -182,7 +274,7 @@ class DecisionEngine(ABC):
             model=req.model,
             answers=answers,
             usage=UsageInfo(
-                input_tokens=int(meta["input_tokens"]),
+                input_tokens=int(meta["input_tokens"]) + extra_input_tokens,
                 questions=len(req.questions),
                 repeated=bool(meta["repeated"]),
                 latency_ms=latency_ms,

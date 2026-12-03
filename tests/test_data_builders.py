@@ -291,9 +291,48 @@ def test_hf_civil_comments_soft_noul_and_ordinal_score_offline():
     }
     assert any(sample.is_hard_negative and sample.hard_label == "no" for sample in first_row_nouls)
     assert any(sample.hard_label == "yes" for sample in nouls)
-    toxic_noul = next(sample for sample in nouls if sample.state.get("human_rater_fraction") == 0.8)
+    toxic_noul = next(
+        sample for sample in nouls
+        if sample.state["moderation_dimension"] == "toxicity" and sample.hard_label == "yes"
+    )
     assert toxic_noul.target_dist == [0.2, 0.8]
     assert any(isinstance(sample.hard_label, int) and sample.hard_label >= 1 for sample in scores)
+
+
+def test_hf_civil_comments_never_leaks_rater_fraction_in_state():
+    rows = [
+        {
+            "text": "You are a loser and I hate you.",
+            "toxicity": 0.8,
+            "severe_toxicity": 0.1,
+            "sexual_explicit": 0.0,
+            "threat": 0.0,
+            "insult": 0.9,
+            "identity_attack": 0.0,
+        },
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "google/civil_comments"
+        return rows
+
+    samples = hf_sources.load_civil_comments(
+        max_samples_per_source=6,
+        seed=0,
+        load_dataset_fn=fake_load_dataset,
+    )
+
+    assert samples
+    for sample in samples:
+        state_text = json.dumps(sample.state, default=str)
+        assert "human_rater_fraction" not in state_text
+        assert "max_human_rater_fraction" not in state_text
+        assert "human_rater_fraction" not in sample.state
+        assert "max_human_rater_fraction" not in sample.state
+        assert "content" in sample.state
+    score_samples = [sample for sample in samples if sample.type == "score"]
+    assert score_samples
+    assert all("human rater evidence" not in sample.question for sample in score_samples)
 
 
 def test_hf_jcommonsenseqa_conversion_offline(monkeypatch):
@@ -509,3 +548,320 @@ def test_build_dataset_cli_parser_accepts_multiple_eval_benchmarks_and_jevbench_
 
     default_args = build_arg_parser().parse_args([])
     assert default_args.eval_benchmark == ["eval/safety_ja_bench/dataset.jsonl"]
+
+
+def test_hf_mmlu_pro_conversion_offline():
+    rows = [
+        {
+            "question_id": 1,
+            "question": "Which mechanism best explains enzymatic catalysis?",
+            "options": ["Lock and key only", "Lowering activation energy", "Increasing substrate heat"],
+            "answer_index": 1,
+            "category": "biology",
+        },
+        {
+            "question_id": 2,
+            "question": "Broken row with bad index",
+            "options": "not-a-list",
+            "answer_index": 0,
+            "category": "math",
+        },
+        {
+            "question_id": 3,
+            "question": "Missing answer index",
+            "options": ["a", "b"],
+            "answer_index": None,
+            "category": "math",
+        },
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "TIGER-Lab/MMLU-Pro"
+        assert kwargs["split"] == "validation"
+        assert kwargs["streaming"] is True
+        return rows
+
+    samples = hf_sources.load_mmlu_pro(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 1
+    sample = samples[0]
+    assert sample.type == "choice"
+    assert sample.slice == "general_reasoning_nli"
+    assert sample.source == "hf:TIGER-Lab/MMLU-Pro"
+    assert sample.hard_label == "B"
+    assert sample.criteria["B"] == "Lowering activation energy"
+    assert sample.state == {"category": "biology", "question": sample.state["question"]}
+    assert sample.question in hf_sources.MMLU_PRO_QUESTIONS
+
+
+def test_hf_race_high_conversion_offline():
+    rows = [
+        {
+            "article": "The lighthouse keeper woke before dawn every day to check the lamp.",
+            "question": "What did the keeper check?",
+            "options": ["The lamp", "The boats", "The weather", "The clock"],
+            "answer": "A",
+        },
+        {
+            "article": "",
+            "question": "Missing article",
+            "options": ["a", "b", "c", "d"],
+            "answer": "B",
+        },
+    ]
+
+    def fake_load_dataset(name, config, **kwargs):
+        assert name == "ehovy/race"
+        assert config == "high"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_race_high(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 1
+    sample = samples[0]
+    assert sample.type == "choice"
+    assert sample.slice == "general_reasoning_nli"
+    assert sample.source == "hf:ehovy/race:high"
+    assert sample.hard_label == "A"
+    assert sample.state["question"] == "What did the keeper check?"
+    assert "lighthouse" in sample.state["article"]
+
+
+def test_hf_reclor_conversion_offline():
+    rows = [
+        {
+            "context": "All engineers who use CAD are licensed. Some licensed engineers teach.",
+            "question": "Which conclusion must be true?",
+            "answers": ["Some teachers use CAD", "No teachers use CAD", "Some engineers are licensed", "None"],
+            "label": 2,
+        },
+        {
+            "context": "Bad row",
+            "question": "Bad answers",
+            "answers": ["only one"],
+            "label": 0,
+        },
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "tasksource/reclor"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_reclor(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 1
+    sample = samples[0]
+    assert sample.type == "choice"
+    assert sample.slice == "general_reasoning_nli"
+    assert sample.source == "hf:tasksource/reclor"
+    assert sample.hard_label == "C"
+    assert sample.criteria["C"] == "Some engineers are licensed"
+    assert "context" in sample.state and "question" in sample.state
+
+
+def test_hf_anli_conversion_offline_and_never_uses_r3():
+    rows = [
+        {"premise": "A dog sleeps on the porch.", "hypothesis": "An animal is resting.", "label": 0},
+        {"premise": "The concert ended at nine.", "hypothesis": "The concert had music.", "label": 1},
+        {"premise": "She has never traveled abroad.", "hypothesis": "She visited France twice.", "label": 2},
+        {"premise": "", "hypothesis": "malformed empty premise", "label": 0},
+    ]
+    calls = []
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "facebook/anli"
+        split = kwargs["split"]
+        calls.append(split)
+        return rows
+
+    samples = hf_sources.load_anli(
+        max_samples_per_source=6, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert calls == ["train_r1", "train_r2"]
+    assert all("r3" not in split for split in calls)
+    assert len(samples) == 6
+    assert all(sample.type == "choice" for sample in samples)
+    assert all(sample.slice == "general_reasoning_nli" for sample in samples)
+    assert {sample.hard_label for sample in samples} == {"entailment", "neutral", "contradiction"}
+    assert all(set(sample.criteria) == {"entailment", "neutral", "contradiction"} for sample in samples)
+    assert {sample.source for sample in samples} == {
+        "hf:facebook/anli:train_r1",
+        "hf:facebook/anli:train_r2",
+    }
+
+
+def test_hf_strategyqa_conversion_offline():
+    rows = [
+        {"question": "Would a compass work on the Moon?", "answer": True},
+        {"question": "Can a shrimp fry rice?", "answer": False},
+        {"question": "Malformed missing answer", "answer": None},
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "ChilleD/StrategyQA"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_strategyqa(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 2
+    assert all(sample.type == "noul" for sample in samples)
+    assert all(sample.slice == "general_reasoning_nli" for sample in samples)
+    assert all(sample.source == "hf:ChilleD/StrategyQA" for sample in samples)
+    assert {sample.hard_label for sample in samples} == {"yes", "no"}
+    assert all("question" in sample.state for sample in samples)
+
+
+def test_hf_sciq_conversion_offline_shuffles_options():
+    rows = [
+        {
+            "question": "What gas do plants absorb?",
+            "support": "Plants use carbon dioxide during photosynthesis.",
+            "correct_answer": "carbon dioxide",
+            "distractor1": "oxygen",
+            "distractor2": "nitrogen",
+            "distractor3": "hydrogen",
+        },
+        {
+            "question": "No support row",
+            "support": "",
+            "correct_answer": "correct",
+            "distractor1": "wrong1",
+            "distractor2": "wrong2",
+            "distractor3": "wrong3",
+        },
+        {
+            "question": "Malformed missing distractor",
+            "support": "",
+            "correct_answer": "correct",
+            "distractor1": "",
+            "distractor2": "wrong2",
+            "distractor3": "wrong3",
+        },
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        assert name == "allenai/sciq"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_sciq(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 2
+    for sample in samples:
+        assert sample.type == "choice"
+        assert sample.slice == "general_reasoning_nli"
+        assert sample.source == "hf:allenai/sciq"
+        assert len(sample.criteria) == 4
+        correct_text = sample.criteria[sample.hard_label]
+        assert correct_text in {"carbon dioxide", "correct"}
+    first = samples[0]
+    assert first.criteria[first.hard_label] == "carbon dioxide"
+    assert "support" in first.state
+    second = samples[1]
+    assert second.criteria[second.hard_label] == "correct"
+    assert "support" not in second.state
+
+
+def test_hf_sciq_correct_answer_not_always_option_a():
+    rows = [
+        {
+            "question": f"Question number {index}",
+            "support": "",
+            "correct_answer": "correct",
+            "distractor1": "wrong1",
+            "distractor2": "wrong2",
+            "distractor3": "wrong3",
+        }
+        for index in range(30)
+    ]
+
+    def fake_load_dataset(name, **kwargs):
+        return rows
+
+    samples = hf_sources.load_sciq(
+        max_samples_per_source=30, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    positions = {sample.hard_label for sample in samples}
+    assert len(positions) > 1, "shuffling must spread the correct answer across option keys"
+    assert all(sample.criteria[sample.hard_label] == "correct" for sample in samples)
+
+
+def test_hf_winogrande_conversion_offline():
+    rows = [
+        {"sentence": "The trophy does not fit in the suitcase because _ is too big.", "option1": "trophy", "option2": "suitcase", "answer": "1"},
+        {"sentence": "The nurse examined the farmer because _ was ill.", "option1": "nurse", "option2": "farmer", "answer": "2"},
+        {"sentence": "Malformed answer", "option1": "a", "option2": "b", "answer": "3"},
+    ]
+
+    def fake_load_dataset(name, config, **kwargs):
+        assert name == "allenai/winogrande"
+        assert config == "winogrande_xl"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_winogrande(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 2
+    assert all(sample.type == "choice" for sample in samples)
+    assert all(sample.slice == "general_reasoning_nli" for sample in samples)
+    assert all(sample.source == "hf:allenai/winogrande:winogrande_xl" for sample in samples)
+    assert {sample.hard_label for sample in samples} == {"option1", "option2"}
+    assert all(set(sample.criteria) == {"option1", "option2"} for sample in samples)
+    assert all("sentence" in sample.state for sample in samples)
+
+
+def test_hf_paws_en_conversion_offline():
+    rows = [
+        {"sentence1": "The cat sat on the mat.", "sentence2": "On the mat sat the cat.", "label": 1},
+        {"sentence1": "Dogs bark loudly.", "sentence2": "Cats meow quietly.", "label": 0},
+        {"sentence1": "", "sentence2": "Missing first sentence", "label": 1},
+    ]
+
+    def fake_load_dataset(name, config, **kwargs):
+        assert name == "google-research-datasets/paws"
+        assert config == "labeled_final"
+        assert kwargs["split"] == "train"
+        return rows
+
+    samples = hf_sources.load_paws_en(
+        max_samples_per_source=4, seed=0, load_dataset_fn=fake_load_dataset
+    )
+
+    assert len(samples) == 2
+    assert all(sample.type == "noul" for sample in samples)
+    assert all(sample.slice == "general_reasoning_nli" for sample in samples)
+    assert all(sample.source == "hf:google-research-datasets/paws:labeled_final" for sample in samples)
+    assert {sample.hard_label for sample in samples} == {"yes", "no"}
+    assert all({"sentence1", "sentence2"} <= set(sample.state) for sample in samples)
+
+
+def test_new_reasoning_loaders_registered_in_source_loaders():
+    assert "mmlu_pro" not in hf_sources.SOURCE_LOADERS
+    assert "TIGER-Lab/MMLU-Pro" not in hf_sources.SOURCE_LOADERS
+    for key in (
+        "ehovy/race:high",
+        "tasksource/reclor",
+        "facebook/anli",
+        "ChilleD/StrategyQA",
+        "allenai/sciq",
+        "allenai/winogrande:winogrande_xl",
+        "google-research-datasets/paws:labeled_final",
+    ):
+        assert key in hf_sources.SOURCE_LOADERS

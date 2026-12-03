@@ -27,6 +27,9 @@ LLAMA_PORT="${LLAMA_PORT:-8081}"
 API_PORT="${API_PORT:-8000}"
 NGL="${NGL:-99}"
 CTX_SIZE="${CTX_SIZE:-8192}"
+TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-2048}"
+TTA_ROTATIONS="${TTA_ROTATIONS:-0}"
+TTA_GATE_CONFIDENCE="${TTA_GATE_CONFIDENCE:-}"
 
 if [[ ! -f "$GGUF_PATH" ]]; then
   echo "GGUF file not found: $GGUF_PATH" >&2
@@ -34,6 +37,14 @@ if [[ ! -f "$GGUF_PATH" ]]; then
 fi
 if [[ ! -d "$TOKENIZER_DIR" ]]; then
   echo "Tokenizer directory not found: $TOKENIZER_DIR" >&2
+  exit 1
+fi
+if ! [[ "$TWICE_MAX_TOKENS" =~ ^[0-9]+$ ]] || [[ "$TWICE_MAX_TOKENS" -lt 1 ]]; then
+  echo "TWICE_MAX_TOKENS must be a positive integer, got: $TWICE_MAX_TOKENS" >&2
+  exit 1
+fi
+if ! [[ "$TTA_ROTATIONS" =~ ^[0-9]+$ ]]; then
+  echo "TTA_ROTATIONS must be a non-negative integer, got: $TTA_ROTATIONS" >&2
   exit 1
 fi
 
@@ -88,12 +99,19 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-"$ROOT_DIR/.venv/bin/sav-serve" \
-  --backend llamacpp \
-  --llama-url "http://127.0.0.1:${LLAMA_PORT}" \
-  --tokenizer "$TOKENIZER_DIR" \
-  --host 127.0.0.1 \
-  --port "$API_PORT" &
+SAV_SERVE_ARGS=(
+  --backend llamacpp
+  --llama-url "http://127.0.0.1:${LLAMA_PORT}"
+  --tokenizer "$TOKENIZER_DIR"
+  --twice-max-tokens "$TWICE_MAX_TOKENS"
+  --tta-rotations "$TTA_ROTATIONS"
+  --host 127.0.0.1
+  --port "$API_PORT"
+)
+if [[ -n "$TTA_GATE_CONFIDENCE" ]]; then
+  SAV_SERVE_ARGS+=(--tta-gate-confidence "$TTA_GATE_CONFIDENCE")
+fi
+"$ROOT_DIR/.venv/bin/sav-serve" "${SAV_SERVE_ARGS[@]}" &
 SERVE_PID=$!
 
 SERVE_STATUS=0

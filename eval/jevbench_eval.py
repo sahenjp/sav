@@ -24,13 +24,14 @@ def load_jevbench_items(public_dir: Path = DEFAULT_JEVBENCH_DIR) -> list[dict[st
         path = public_dir / f"{tier}.jsonl"
         if not path.exists():
             raise FileNotFoundError(f"JevBench tier not found: {path}")
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            row["_tier"] = tier
-            items.append(row)
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                row["_tier"] = tier
+                items.append(row)
     return items
 
 
@@ -271,6 +272,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dtype", default="bfloat16")
     parser.add_argument("--layout", choices=("header", "decider"), default="header")
     parser.add_argument("--repeat-mode", choices=("auto", "never", "always"), default="auto")
+    parser.add_argument("--twice-max-tokens", type=int, default=2048)
+    parser.add_argument("--tta-rotations", type=int, default=0)
+    parser.add_argument("--tta-gate-confidence", type=float, default=None)
     parser.add_argument("--public-dir", default=str(DEFAULT_JEVBENCH_DIR))
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--output", default=None)
@@ -288,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
             attention_mode=args.attention_mode,
             device=args.device,
             dtype=args.dtype,
+            twice_max_tokens=args.twice_max_tokens,
+            tta_rotations=args.tta_rotations,
+            tta_gate_confidence=args.tta_gate_confidence,
         )
         try:
             with TestClient(create_app(engine)) as client:

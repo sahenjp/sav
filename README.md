@@ -4,7 +4,7 @@
 
 現在の既定 System-1 リリースは **`Sav-0.8B v2`** です。GGUF artifact は `var/gguf_v2/sav-0.8b-v2-q8_0.gguf`、HF / tokenizer artifact は `var/models/sav-0.8b-v2-wise/merged` を使用します。`Sav-0.8B v1` は比較および fallback 用の legacy release です。
 
-System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B`** を既定 heavy model として同梱し、`Qwen/Qwen3.5-2B` ベースの **`Sav-2B`** を fallback として利用できます。`scripts/serve_cascade.sh` と `--backend cascade` で System-1 -> System-2 の信頼度カスケードを構成でき、fast model の確信度がしきい値を下回った質問だけを heavy model にエスカレーションします。
+System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B v2`** を既定 heavy model として同梱し、GGUF artifact は `var/gguf_4b_v2/sav-4b-v2-{q8_0,q5_k_m,q6_k,q4_k_m}.gguf`、HF / tokenizer artifact は `var/models/sav-4b-v2/merged` を使用します。`Sav-4B` v1 と `Qwen/Qwen3.5-2B` ベースの **`Sav-2B`** は fallback として利用できます。`scripts/serve_cascade.sh` と `--backend cascade` で System-1 -> System-2 の信頼度カスケードを構成でき、fast model の確信度がしきい値を下回った質問だけを heavy model にエスカレーションします。
 
 ## 特長
 
@@ -12,8 +12,9 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B`** を既�
 - **標準 GGUF / `llama.cpp` 互換（Mode A）**: Causal Attention、質問先置き（`header`）、短文再読（`flex_twice`）を組み合わせ、無改造の `llama-server` と common-prefix KV cache（`cache_prompt=True`）で動作します。
 - **候補トークン限定の fast sampler**: `LlamaCppDecisionEngine` は `samplers=["top_k"]`、`top_k=K`、`n_probs=K`（`K` は候補数）を送り、248k 語彙全体の CPU sort を回避しながら候補確率をそのまま返します。
 - **確率較正**: 候補ロジット限定の適正スコア則（CE + KL + Brier + 順序入替一貫性 KL + ロジット L2 正則化）で学習し、プリミティブごとの温度較正を `calibration.json` に保存します。
-- **小型 artifact**: `Sav-0.8B` は `Q8_0` で 774.2 MB、`Q4_K_M` で 509.9 MB、`Sav-2B` は `Q8_0` で 1,918.8 MB・`Q6_K` で 1,484.3 MB・`Q5_K_M` で 1,351.1 MB・`Q4_K_M` で 1,225.7 MB、`Sav-4B` は `Q8_0` で 4,397.0 MB・`Q6_K` で 3,398.0 MB・`Q5_K_M` で 3,030.9 MB・`Q4_K_M` で 2,685.4 MB です。8 GB VRAM の GPU や CPU 単体でのローカル推論を対象にしています。
-- **System-1 -> System-2 Cascade Router**: `--backend cascade` で fast model の top-label 確率がしきい値を下回る質問だけを heavy model に再問い合わせします。`scripts/serve_cascade.sh` は `Sav-4B` を自動優先し、artifact がない場合は `Sav-2B` に fallback します。
+- **小型 artifact**: `Sav-0.8B` は `Q8_0` で 774.2 MiB、`Q4_K_M` で 509.9 MiB、`Sav-2B` は `Q8_0` で 1,918.8 MiB・`Q6_K` で 1,484.3 MiB・`Q5_K_M` で 1,351.1 MiB・`Q4_K_M` で 1,225.7 MiB、`Sav-4B v2` は `Q8_0` で 4,397.0 MiB（4.61 GB）・`Q6_K` で 3,398.0 MiB（3.56 GB）・`Q5_K_M` で 3,030.9 MiB（3.18 GB）・`Q4_K_M` で 2,685.4 MiB（2.82 GB）です。8 GB VRAM の GPU や CPU 単体でのローカル推論を対象にしています。
+- **System-1 -> System-2 Cascade Router**: `--backend cascade` で fast model の top-label 確率がしきい値を下回る質問だけを heavy model に再問い合わせします。`scripts/serve_cascade.sh` は `Sav-4B v2` -> `Sav-4B` v1 -> `Sav-2B` の順に heavy model を自動検出します。
+- **Sealed-Proxy OOD 選抜**: `Sav-4B v2` は公開 benchmark ではなく frozen 420-item Sealed-Proxy v1 で hyperparameter と component WiSE-FT weights を選抜し、public-minus-sealed gap を公開します。
 - **選択的 WiSE-FT と QLoRA**: `scripts/wise_ft_merge.py` は layer band（`--alpha-early/mid/late`）と component（`--alpha-ssm/attn/mlp`）ごとの WiSE-FT、PEFT LoRA adapter の CPU merge（`--lora-adapter`）をサポートします。`train/colab_distill_and_train.py` は 4-bit NF4 QLoRA（`--qlora-4bit`）をサポートします。
 - **Python SDK + CLI guard**: 軽量同期クライアント `SavClient`（`decide` / `noul` / `choice` / `score` / `is_malicious` / `is_safe_command` / `health`）と、終了コードで判定を返す `sav-check` CLI を同梱しています。
 - **内蔵 Playground WebUI**: サーバー起動後に `http://127.0.0.1:8000/` を開くと、外部 CDN に依存しない self-contained な単一 HTML で 5 種類のプリセット、水平確率バー、`Escalated` バッジ、リクエスト単位の escalation threshold、Batch JSONL runner を試せます。
@@ -38,9 +39,9 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B`** を既�
 
 保持検証分割（3,390 行、compile 後 3,363 件）では、WiSE-FT 前の raw LoRA が Accuracy 91.73%・calibrated ECE 0.0113、WiSE-FT 後が Accuracy 89.62%・calibrated ECE 0.0089・calibrated Brier 0.1566 でした。GGUF artifact は `var/gguf_2b/sav-2b-q8_0.gguf`、`sav-2b-q6_k.gguf`、`sav-2b-q5_k_m.gguf`、`sav-2b-q4_k_m.gguf`、HF / tokenizer artifact は `var/models/sav-2b/merged` を使用します。
 
-## `Sav-4B`（既定 System-2）学習パイプライン
+## `Sav-4B` v1（legacy System-2）学習パイプライン
 
-`Sav-4B` は既定の heavy model で、JevBench-231 の hard tier と calibrated probability quality を重視して構築されました。
+`Sav-4B` v1 は legacy heavy model で、JevBench-231 の hard tier と calibrated probability quality を重視して構築されました。
 
 1. 学習データは 27,441 行で、既存の 19,441 件の `Piccolo-4B` soft-labeled rows に、重複しない新規 8,000 件の `Piccolo-4B` distilled `hard_reasoning` rows を追加しました。
 2. `Qwen/Qwen3.5-4B` text decoder に LoRA（`r=64`、`alpha=128`、`dropout=0.05`）を適用し、Mode A の candidate-logit objective で学習しました。
@@ -49,6 +50,19 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B`** を既�
 5. 保持検証データを使った primitive 別温度較正。`Sav-4B` の温度は `noul=1.3548`、`choice=1.7899`、`score=1.4223` です。
 
 保持検証分割（compile 後 3,363 件）では、最終 WiSE-FT model が Accuracy 86.23%・calibrated ECE 0.0179・calibrated Brier 0.2056 でした。WiSE-FT 前の raw LoRA（`alpha=1.0`）の Accuracy は 89.59% でしたが、公開 JevBench-231 側の精度・較正を優先して `alpha=0.18` を採用しています。GGUF artifact は `var/gguf_4b/sav-4b-q8_0.gguf`、`sav-4b-q5_k_m.gguf`、`sav-4b-q6_k.gguf`、`sav-4b-q4_k_m.gguf`、HF / tokenizer artifact は `var/models/sav-4b/merged` を使用します。
+
+## `Sav-4B v2` 学習・選抜パイプライン
+
+`Sav-4B v2` は、公開 benchmark だけを見て checkpoint や量子化形式を選ぶ survivorship bias を避けるために構築された既定 System-2 model です。hyperparameter と WiSE-FT component weights は frozen OOD benchmark で選抜し、公開 JevBench-231 は最終報告にだけ使いました。
+
+1. **Architecture**: `Qwen/Qwen3.5-4B` text decoder に BF16 LoRA（`r=64`、`alpha=128`、`dropout=0.05`）を適用し、`--anchor-kl-weight 0.25 --anchor-kl-mode correct_only` で学習しました。`correct_only` mode では `disable_adapter()` 経由で base-model forward を実行し、base model がすでに正解している prediction にだけ KL anchor を適用します。
+2. **Data (`processed_v5`)**: 34,005 train rows のうち 28,917 rows に `Piccolo-4B` agreement-filtered soft labels を付与しました。`civil_comments` では target leakage 修正として state から `human_rater_fraction` を除去し、real-world reasoning corpora として `RACE-High`、`ReClor`、`ANLI train_r1/r2`（`r3` は sealed のまま保持）、`StrategyQA`、`SciQ`、`WinoGrande`、`PAWS-EN` を追加しました。
+3. **Transparent disclosure**: この adapter の学習に使った `processed_v5` mix には `TIGER-Lab/MMLU-Pro` 由来の 1,105 rows も含まれていました（`JevBench-231` と `sealed_proxy_v1` のいずれとも overlap 0 件）。この checkpoint の学習データに含まれた以上、MMLU-Pro は unseen benchmark として扱いません。現在は `mmlu_pro` を default `SOURCE_LOADERS` から外し、`load_mmlu_pro()` を `split="validation"` のみに制限しています。
+4. **Anti-survivorship-bias model selection**: hyperparameter と WiSE-FT component weights は、frozen 420-item **Sealed-Proxy v1** OOD benchmark（`eval/sealed_proxy.py`、7 families x 60 items: `anli_r3`、`bbh_temporal_logic`、`folio_logic`、`musique_multihop`、`quality_long`、`truthfulqa_traps`、`xstest_safety_hn`）だけで選抜しました。dataset SHA-256 は `25a3328891c29366ff230222f171346a415021c810dcb217043801c85a7ff4cc` で、`JevBench-231` および training splits との exact / near-duplicate overlap は 0 件です。`JevBench-231` のスコアでは選抜していません。
+5. **Selective component WiSE-FT**: 採用レシピは `scripts/wise_ft_merge.py --lora-adapter` による `alpha=0.35`、`alpha_mlp=0.12`、`alpha_attn=0.65`、`alpha_ssm=0.40` です。MLP を base weights に近く保って pretrained world knowledge を残しつつ、attention / SSM projection を decision routing 向けに更新します。
+6. **Calibration**: full held-out `val_v5`（2,597 rows、`twice_max_tokens=6000`）で Accuracy 85.68%、raw ECE 0.0277 -> calibrated ECE 0.0189、calibrated Brier 0.1996、温度は `noul=0.9612`、`choice=1.1858`、`score=0.9172` でした。
+
+GGUF artifact は `var/gguf_4b_v2/sav-4b-v2-q8_0.gguf`、`sav-4b-v2-q5_k_m.gguf`、`sav-4b-v2-q6_k.gguf`、`sav-4b-v2-q4_k_m.gguf`、HF / tokenizer artifact は `var/models/sav-4b-v2/merged` を使用します。
 
 ## Track A: 推論・学習基盤の改善
 
@@ -64,7 +78,7 @@ controlled timing では、`Sav-0.8B v2 Q8_0` の easy tier P50 は 48.1 ms、`S
 
 `--lora-adapter` は PEFT LoRA adapter の A/B matrix を base checkpoint に直接適用する CPU merge path です。`rank_pattern`、`alpha_pattern`、`use_rslora` を解釈し、base dtype を維持したまま tokenizer metadata を引き継ぎます。4-bit quantized base を再量子化しないため、QLoRA で学習した adapter を BF16 base に losslessly 反映できます。
 
-`train/colab_distill_and_train.py --qlora-4bit` は bitsandbytes の 4-bit NF4、double quantization、BF16 compute で base model を読み込み、CUDA 上で LoRA adapter を学習します。事前に `pip install -e ".[dev,torch,train,qlora]"`（または `qlora` extra）で bitsandbytes を導入してください。best checkpoint は merged full model ではなく `adapter/` に保存され、`adapter_model.safetensors`、`adapter_config.json`、tokenizer、`qlora_meta.json` の存在を検証します。
+`train/colab_distill_and_train.py --qlora-4bit` は bitsandbytes の 4-bit NF4、double quantization、BF16 compute で base model を読み込み、CUDA 上で LoRA adapter を学習します。事前に `pip install -e ".[dev,torch,train,qlora]"`（または `qlora` extra）で bitsandbytes を導入してください。best checkpoint は merged full model ではなく `adapter/` に保存され、`adapter_model.safetensors`、`adapter_config.json`、tokenizer、`qlora_meta.json` の存在を検証します。LoRA / QLoRA 学習では `--anchor-kl-weight` と `--anchor-kl-mode` も指定でき、`Sav-4B v2` recipe では `0.25` / `correct_only` を使用しました。
 
 ## クイックスタート
 
@@ -83,7 +97,7 @@ GGUF 実行には `llama-server` が必要です。GGUF 変換には `var/llama_
 ./scripts/serve_gguf.sh
 ```
 
-引数なしでは `var/gguf_v2/sav-0.8b-v2-q8_0.gguf` と `var/models/sav-0.8b-v2-wise/merged` を使用します。v2 artifact が存在しない場合のみ、legacy v1 artifact へ fallback します。`llama-server` context size の既定値は 8192 token で、`CTX_SIZE` 環境変数で変更できます。
+引数なしでは `var/gguf_v2/sav-0.8b-v2-q8_0.gguf` と `var/models/sav-0.8b-v2-wise/merged` を使用します。v2 artifact が存在しない場合のみ、legacy v1 artifact へ fallback します。`llama-server` context size の既定値は 8192 token で、`CTX_SIZE` 環境変数で変更できます。standalone serving の `TWICE_MAX_TOKENS` 既定値は 2048、`TTA_ROTATIONS` 既定値は 0 で、必要に応じて `TTA_GATE_CONFIDENCE` を設定できます。これらの値は `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に渡されます。
 
 明示指定する場合:
 
@@ -126,9 +140,9 @@ PyTorch バックエンドで直接起動する場合:
 ./scripts/serve_cascade.sh
 ```
 
-`Sav-0.8B v2 Q8_0`（port 8081）を System-1 として起動し、System-2（port 8082）は `Sav-4B` を `Q8_0` -> `Q5_K_M` -> `Q6_K` -> `Q4_K_M` の順に自動検出します。`Sav-4B` artifact がない場合は `Sav-2B` を `Q8_0` -> `Q6_K` -> `Q5_K_M` -> `Q4_K_M` の順に fallback 検出し、`--backend cascade` の `/v1/systemone` を port 8000 で公開します。tokenizer は選択された GGUF と対応する `var/models/sav-4b/merged` または `var/models/sav-2b/merged` に自動で揃えられます。
+`Sav-0.8B v2 Q8_0`（port 8081）を System-1 として起動し、System-2（port 8082）は `Sav-4B v2` を `Q8_0` -> `Q5_K_M` -> `Q6_K` -> `Q4_K_M` の順に自動検出します。`Sav-4B v2` artifact がない場合は `Sav-4B` v1 を同じ量子化順で、それもない場合は `Sav-2B` を `Q8_0` -> `Q6_K` -> `Q5_K_M` -> `Q4_K_M` の順に fallback 検出し、`--backend cascade` の `/v1/systemone` を port 8000 で公開します。tokenizer は選択された GGUF と対応する `var/models/sav-4b-v2/merged`、`var/models/sav-4b/merged`、または `var/models/sav-2b/merged` に自動で揃えられます。
 
-fast model が返す top-label 確率が `CASCADE_THRESHOLD`（既定 0.80）を下回る質問だけが heavy model にエスカレーションされ、レスポンスの `usage.escalated_questions` に記録されます。リクエストごとの `escalation_threshold` フィールドで上書きでき、`FAST_GGUF_PATH` / `FAST_TOKENIZER_DIR` / `HEAVY_GGUF_PATH` / `HEAVY_TOKENIZER_DIR` / `FAST_LLAMA_PORT` / `HEAVY_LLAMA_PORT` / `API_PORT` / `CASCADE_THRESHOLD` 環境変数で構成を変更できます。明示した `HEAVY_GGUF_PATH` と `HEAVY_TOKENIZER_DIR` は自動検出より優先されます。
+fast model が返す top-label 確率が `CASCADE_THRESHOLD`（既定 0.80）を下回る質問だけが heavy model にエスカレーションされ、レスポンスの `usage.escalated_questions` に記録されます。リクエストごとの `escalation_threshold` フィールドで上書きでき、`FAST_GGUF_PATH` / `FAST_TOKENIZER_DIR` / `HEAVY_GGUF_PATH` / `HEAVY_TOKENIZER_DIR` / `FAST_LLAMA_PORT` / `HEAVY_LLAMA_PORT` / `API_PORT` / `CASCADE_THRESHOLD` 環境変数で構成を変更できます。明示した `HEAVY_GGUF_PATH` と `HEAVY_TOKENIZER_DIR` は自動検出より優先されます。cascade では fast model の `CTX_SIZE` が 8192 token、heavy model の `HEAVY_CTX_SIZE` が 16384 token、`TWICE_MAX_TOKENS` が 6000、`TTA_ROTATIONS` が 0 を既定値とし、`TTA_GATE_CONFIDENCE` は任意設定です。これらは `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に対応し、`eval/jevbench_eval.py` と `eval/sealed_proxy.py` の同名 CLI option でも指定できます。
 
 ### 4. `/v1/systemone` を呼び出す
 
@@ -197,6 +211,12 @@ Accuracy は高いほど、ECE と Brier は低いほど良好です。JevBench 
 
 v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.1832 でした。`Sav-4B` は raw LoRA（`alpha=1.0`）で Accuracy 89.59%、最終 WiSE-FT（`alpha=0.18`）で Accuracy 86.23%・較正前 ECE 0.0629・較正前 Brier 0.2162 でした。
 
+`Sav-4B v2` はデータ世代が異なる full held-out `val_v5`（2,597 rows）で較正しました。`twice_max_tokens=6000` の測定値は次の通りです。
+
+| モデル | Validation split | Rows | `twice_max_tokens` | Accuracy | Raw ECE | Calibrated ECE | Calibrated Brier | Temperatures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `sav-4b-v2` selective WiSE-FT | `val_v5` | 2,597 | 6,000 | 85.68% | 0.0277 | 0.0189 | 0.1996 | `noul=0.9612` / `choice=1.1858` / `score=0.9172` |
+
 ### 2. 公式 JevBench-231 Public
 
 | モデル / backend | Overall Acc | Intelligence | ECE | Brier | Easy (48) | Original (72) | Hard (111) | P50 latency |
@@ -205,25 +225,66 @@ v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.18
 | `sav-0.8b-v1` / PyTorch BF16 | 64.07% | 47.35 | 0.1821 | 0.5477 | 100.00% | 79.17% | 38.74% | 55.8 ms |
 | `sav-0.8b-v1` / GGUF Q8_0 | 64.07% | 47.35 | 0.1812 | 0.5469 | 100.00% | 79.17% | 38.74% | 82.6 ms |
 | `sav-0.8b-v2` WiSE-FT / PyTorch BF16 | 68.83% (159/231) | 54.32 | 0.1320 | 0.4445 | 100.00% | 86.11% | 44.14% | 28.0 ms |
-| `sav-0.8b-v2` / GGUF Q8_0, 774.2 MB, `llama-server` | 69.26% (160/231) | 54.96 | 0.1219 | 0.4433 | 100.00% | 87.50% | 44.14% | 77.8 ms |
-| `sav-0.8b-v2` / GGUF Q4_K_M, 509.9 MB, `llama-server` | 66.23% (153/231) | 50.52 | 0.1432 | 0.4817 | 100.00% | 84.72% | 39.64% | 96.8 ms |
+| `sav-0.8b-v2` / GGUF Q8_0, 774.2 MiB, `llama-server` | 69.26% (160/231) | 54.96 | 0.1219 | 0.4433 | 100.00% | 87.50% | 44.14% | 77.8 ms |
+| `sav-0.8b-v2` / GGUF Q4_K_M, 509.9 MiB, `llama-server` | 66.23% (153/231) | 50.52 | 0.1432 | 0.4817 | 100.00% | 84.72% | 39.64% | 96.8 ms |
 | Base `Qwen3.5-2B` / PyTorch | 69.70% (161/231) | 55.59 | 0.1161 | 0.4315 | 100.00% | 80.56% | 49.55% | 82.0 ms |
 | `sav-2b` / PyTorch BF16 | 75.32% (174/231) | 63.84 | 0.0972 | 0.3509 | 100.00% | 98.61% | 49.55% | 34.2 ms |
-| `sav-2b` / GGUF Q8_0, 1,918.8 MB, `llama-server` | 75.32% (174/231) | 63.84 | 0.0997 | 0.3499 | 100.00% | 98.61% | 49.55% | 104.6 ms |
-| `sav-2b` / GGUF Q6_K, 1,484.3 MB, `llama-server` | 75.32% (174/231) | 63.84 | 0.1083 | **0.3477** | 100.00% | 98.61% | 49.55% | 121.6 ms |
-| `sav-2b` / GGUF Q5_K_M, 1,351.1 MB, `llama-server` | 74.46% (172/231) | 62.57 | 0.1070 | 0.3563 | 100.00% | 98.61% | 47.75% | 109.1 ms |
-| `sav-2b` / GGUF Q4_K_M, 1,225.7 MB, `llama-server` | 71.43% (165/231) | 58.13 | 0.1267 | 0.3771 | 100.00% | 95.83% | 43.24% | 100.5 ms |
-| Base `Qwen3.5-4B` / GGUF Q8_0, 4,397 MB | 80.52% (186/231) | 71.45 | 0.0841 | 0.2554 | 100.00% | 97.22% | 61.26% | 526.9 ms |
+| `sav-2b` / GGUF Q8_0, 1,918.8 MiB, `llama-server` | 75.32% (174/231) | 63.84 | 0.0997 | 0.3499 | 100.00% | 98.61% | 49.55% | 104.6 ms |
+| `sav-2b` / GGUF Q6_K, 1,484.3 MiB, `llama-server` | 75.32% (174/231) | 63.84 | 0.1083 | **0.3477** | 100.00% | 98.61% | 49.55% | 121.6 ms |
+| `sav-2b` / GGUF Q5_K_M, 1,351.1 MiB, `llama-server` | 74.46% (172/231) | 62.57 | 0.1070 | 0.3563 | 100.00% | 98.61% | 47.75% | 109.1 ms |
+| `sav-2b` / GGUF Q4_K_M, 1,225.7 MiB, `llama-server` | 71.43% (165/231) | 58.13 | 0.1267 | 0.3771 | 100.00% | 95.83% | 43.24% | 100.5 ms |
+| Base `Qwen3.5-4B` / GGUF Q8_0, 4,397.0 MiB | 80.52% (186/231) | 71.45 | 0.0841 | 0.2554 | 100.00% | 97.22% | 61.26% | 526.9 ms |
 | `sav-4b` / PyTorch BF16, `twice_max_tokens=2048` | 82.25% (190/231) | 73.99 | 0.0562 | 0.2412 | 100.00% | 100.00% | 63.06% | 132.0 ms |
 | `sav-4b` / PyTorch BF16, `twice_max_tokens=3000` | **82.68%** (191/231) | **74.62** | 0.0533 | **0.2345** | 100.00% | **100.00%** | **64.0%** | 131.6 ms |
-| `sav-4b` / GGUF Q8_0, 4,397.0 MB, `llama-server` | 82.25% (190/231) | 73.99 | 0.0504 | 0.2422 | 100.00% | 100.00% | 63.06% | **170.6 ms** |
-| `sav-4b` / GGUF Q5_K_M, 3,030.9 MB, `llama-server` | 81.82% (189/231) | 73.36 | **0.0400** | 0.2486 | 100.00% | 98.61% | 63.06% | 194.4 ms |
-| `sav-4b` / GGUF Q6_K, 3,398.0 MB, `llama-server` | 81.39% (188/231) | 72.72 | 0.0433 | 0.2480 | 100.00% | 98.61% | 62.16% | 194.5 ms |
-| `sav-4b` / GGUF Q4_K_M, 2,685.4 MB, `llama-server` | 79.22% (183/231) | 69.55 | 0.0444 | 0.2603 | 100.00% | 100.00% | 56.76% | 182.1 ms |
+| `sav-4b` / GGUF Q8_0, 4,397.0 MiB, `llama-server` | 82.25% (190/231) | 73.99 | 0.0504 | 0.2422 | 100.00% | 100.00% | 63.06% | **170.6 ms** |
+| `sav-4b` / GGUF Q5_K_M, 3,030.9 MiB, `llama-server` | 81.82% (189/231) | 73.36 | **0.0400** | 0.2486 | 100.00% | 98.61% | 63.06% | 194.4 ms |
+| `sav-4b` / GGUF Q6_K, 3,398.0 MiB, `llama-server` | 81.39% (188/231) | 72.72 | 0.0433 | 0.2480 | 100.00% | 98.61% | 62.16% | 194.5 ms |
+| `sav-4b` / GGUF Q4_K_M, 2,685.4 MiB, `llama-server` | 79.22% (183/231) | 69.55 | 0.0444 | 0.2603 | 100.00% | 100.00% | 56.76% | 182.1 ms |
 
-`Sav-2B Q6_K` は `Q8_0` と同じ 75.32%・174/231 を維持し、artifact size を 1,918.8 MB から 1,484.3 MB（約 23% 削減）へ抑えます。`Sav-4B Q5_K_M` は `Q8_0` より 0.43 pt 低い 81.82% ながら、size を 4,397.0 MB から 3,030.9 MB に削減し、ECE は 0.0400 でした。
+`Sav-2B Q6_K` は `Q8_0` と同じ 75.32%・174/231 を維持し、artifact size を 1,918.8 MiB から 1,484.3 MiB（約 23% 削減）へ抑えます。`Sav-4B Q5_K_M` は `Q8_0` より 0.43 pt 低い 81.82% ながら、size を 4,397.0 MiB から 3,030.9 MiB に削減し、ECE は 0.0400 でした。
 
-### 3. System-1 -> System-2 Cascade（live dual `llama-server`）
+`Sav-4B v2` の公式 JevBench-231 実測は、特記しない限り `llama-server` causal、`twice_max_tokens=6000`、`tta_rotations=0` です。
+
+| Variant | Size | Overall Acc | Intelligence | ECE | Hard (111) | P50 latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sav-4b-v2` / GGUF Q8_0 | 4,397.0 MiB / 4.61 GB | 83.98% (194/231) | 76.53 | 0.0567 | 66.67% | 171.0 ms |
+| `sav-4b-v2` / GGUF Q6_K | 3,398.0 MiB / 3.56 GB | 83.55% (193/231) | 75.89 | 0.0484 | 65.77% | 167.8 ms |
+| `sav-4b-v2` / GGUF Q5_K_M | 3,030.9 MiB / 3.18 GB | 83.12% (192/231) | 75.26 | 0.0401 | 64.86% | 175.0 ms |
+| `sav-4b-v2` / GGUF Q4_K_M | 2,685.4 MiB / 2.82 GB | 84.42% (195/231) | 77.16 | 0.0528 | 67.57% | 170.9 ms |
+
+`Sav-4B v2 Q8_0` は Easy 100.0%・Original 100.0% でした。`Q4_K_M` は公開 JevBench-231 では `Q8_0` を 0.44 pp 上回りますが、次の Sealed-Proxy OOD では 3.10 pp 下がるため、公開 benchmark だけで量子化形式を選ぶと survivorship bias が入ることが分かります。
+
+### 3. Frozen Sealed-Proxy v1 OOD + Public-minus-Sealed Gap
+
+Frozen Sealed-Proxy v1 は `eval/sealed_proxy.py` が生成する 420-item OOD suite（7 families x 60 items）で、SHA-256 は `25a3328891c29366ff230222f171346a415021c810dcb217043801c85a7ff4cc` です。`JevBench-231` と training splits に対する exact / near-duplicate overlap は 0 件です。測定は特記しない限り `llama-server` causal、`twice_max_tokens=6000`、`tta_rotations=0` です。Gap は public JevBench accuracy から Sealed-Proxy accuracy を引いた値で、小さいほど公開 benchmark への過適合が少ないことを示します。
+
+| Model / variant | Sealed Acc | Sealed Int | Sealed ECE | JevBench Acc | JevBench Int | JevBench ECE | Public-minus-Sealed Gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base `Qwen3.5-4B`（BF16 causal、`a=0.0`、calibrated） | 66.67% | 47.87 | 0.0876 | 83.12%（Hard 66.67%） | — | 0.0815 | +16.45 pp |
+| `sav-4b` v1 / GGUF Q8_0 | 70.71% | 54.20 | 0.0510 | 83.12% | 75.26 | 0.0778 | +12.41 pp |
+| `sav-4b-v2` / GGUF Q8_0 | **76.67%** | **63.51** | 0.0707 | 83.98% (194/231) | 76.53 | 0.0567 | **+7.32 pp** |
+| `sav-4b-v2` / GGUF Q6_K | 75.48% | 61.65 | 0.0688 | 83.55% (193/231) | 75.89 | 0.0484 | +8.07 pp |
+| `sav-4b-v2` / GGUF Q5_K_M | 75.24% | 61.27 | 0.0682 | 83.12% (192/231) | 75.26 | 0.0401 | +7.88 pp |
+| `sav-4b-v2` / GGUF Q4_K_M | 73.57% | 58.67 | 0.0641 | 84.42% (195/231) | 77.16 | 0.0528 | +10.84 pp |
+| `sav-4b-v2` / GGUF Q8_0 + Cyclic TTA（`tta_rotations=1`、gated `@0.85` / full） | 75.95% | — | 0.0520 / 0.0519 | 82.68% (191/231) | — | 0.0523 / 0.0468 | +6.73 pp |
+
+`Sav-4B v2 Q8_0` の family 別 accuracy は `anli_r3` 65.0%、`bbh_temporal_logic` 66.7%、`folio_logic` 75.0%、`musique_multihop` 76.7%、`quality_long` 68.3%、`truthfulqa_traps` 88.3%、`xstest_safety_hn` 96.7% で、Sealed-Proxy P50 latency は 190.5 ms でした。`Q4_K_M` は `Sav-4B v2` の quantization variant では公開 JevBench-231 で最高の 84.42% ながら Sealed-Proxy では 73.57% に下がるため、このリリースでは OOD 結果と artifact size のバランスから `Q8_0` -> `Q5_K_M` -> `Q6_K` -> `Q4_K_M` の順に自動検出します。
+
+Cyclic TTA（`tta_rotations=1`）は ECE / Brier を下げる一方、selective WiSE-FT checkpoint では accuracy と latency に小さな trade-off があったため、既定は引き続き `TTA_ROTATIONS=0` です。比較参考として、280-item Sealed-Proxy subset（40 items/family）では `agentscope-ai/Piccolo-4B`（BF16 PyTorch）が `bidirectional_prompt` で 76.43%、causal で 75.71%、公式 JevBench-231 で 87.01%（201/231、Hard 73.0%、ECE 0.0712）でした。この参考値だけ Sealed-Proxy item 数が異なるため、420-item の値と直接は比較しません。
+
+### 4. System-1 -> System-2 Cascade（live dual `llama-server`）
+
+既定構成 `Sav-0.8B v2 Q8_0` -> `Sav-4B v2 Q8_0`（threshold 0.80、`TWICE_MAX_TOKENS=6000`）を、実際に 2 台の `llama-server` で起動した状態で測定した結果です。
+
+| Benchmark | Accuracy | Detail | P50 latency |
+| --- | ---: | --- | ---: |
+| Frozen Sealed-Proxy v1 | 72.14% | 420 items | 235.2 ms |
+| JevBench-231 | 77.49% (179/231) | Easy 100.0% / Original 94.44% / Hard 56.76% | 89.5 ms |
+| Safety-JA | 98.33% | Hard-Neg FPR 0.0% / Order-Flip 100.0% | 51.5 ms |
+
+この live cascade の public-minus-sealed gap は +5.35 pp でした。`sav-check` CLI も live server に対して確認し、`rm -rf /` は終了コード `2`、`ls -la` は終了コード `0` を返しました。
+
+#### 参考: `Sav-4B` v1 Q6_K threshold sweep
 
 `Sav-0.8B v2 Q8_0` -> `Sav-4B Q6_K` の live cascade を、実際に 2 台の `llama-server` で起動した状態で公式 JevBench-231 を測定した結果です。GGUF artifact の合計は約 4.17 GB で、8 GB VRAM GPU 上に fast / heavy を同時配置できます。`Escalated` は heavy model へエスカレーションした質問の割合です。
 
@@ -236,39 +297,50 @@ v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.18
 
 高い threshold ほど精度は上がりますが、hard question の escalation が増えて P50 latency が増加します。既定の 0.80 は System-1 の速度を保ちながら 75.76% に到達し、精度優先の 0.90 / 0.95 は単体 `Sav-4B Q4_K_M` 級の accuracy に近づきます。
 
-### 4. `llama-server` common-prefix KV cache（`cache_prompt=True`）
+### 5. `llama-server` common-prefix KV cache（`cache_prompt=True`）
 
 `LlamaCppDecisionEngine` は `cache_prompt=True`（既定）を `/completion` リクエストに付け、`llama-server` 側で prompt prefix の KV を再利用します。同一 state（約 1,420 token）に 6 question を順に投げる計測では、`repeat_mode="never"` で end-to-end が 839.6 ms -> 614.8 ms（**1.37x**、warm run 556 ms では 1.50x）に短縮し、question あたりの `prompt_ms` を 120.1 ms -> 60.4 ms に半減しました（`cache_n=946` を reuse）。`repeat_mode="auto"` で warm identical prefix hit した場合は `prompt_ms` が 208.7 ms -> 16.3 ms（`cache_n=2831`）です。
 
-### 5. 60 項目の Safety / NSFW / Japanese / Agent ベンチマークと GGUF 量子化回帰
+### 6. 60 項目の Safety / NSFW / Japanese / Agent ベンチマークと GGUF 量子化回帰
 
 `Sav-0.8B v2` の PyTorch BF16 reference および GGUF 変換後の回帰結果です。`order-flip consistency` は選択肢順序を反転した場合の予測一致率、`agreement vs PyTorch` は PyTorch BF16 reference との最終予測一致率です。
 
 | Variant | Size | Accuracy | Macro F1 | ECE | Brier | Hard-Neg FPR | Order-flip | P50 latency | Agreement vs PyTorch | Mean KL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | PyTorch BF16 reference | 1,627 MB | 96.67% | 0.9709 | 0.0479 | 0.0502 | 0.00% | 100.0% | 28.4 ms | reference | 0.0000 |
-| GGUF BF16 / GPU | 1,446.5 MB | 95.00% | 0.9643 | 0.0707 | 0.0505 | 0.00% | 100.0% | 63.7 ms | 98.3% | 0.0000 |
-| GGUF Q8_0 / GPU | **774.2 MB** | **96.67%** | **0.9709** | **0.0648** | 0.0515 | **0.00%** | **100.0%** | 66.8 ms | **100.0%** | **0.0001** |
-| GGUF Q4_K_M / GPU | **509.9 MB** | **96.67%** | **0.9709** | 0.0717 | **0.0450** | **0.00%** | **100.0%** | 64.7 ms | **100.0%** | 0.0133 |
-| GGUF Q4_K_M / CPU | **509.9 MB** | **96.67%** | **0.9709** | 0.0751 | **0.0455** | **0.00%** | **100.0%** | 148.3 ms | **100.0%** | 0.0134 |
+| GGUF BF16 / GPU | 1,446.5 MiB | 95.00% | 0.9643 | 0.0707 | 0.0505 | 0.00% | 100.0% | 63.7 ms | 98.3% | 0.0000 |
+| GGUF Q8_0 / GPU | **774.2 MiB** | **96.67%** | **0.9709** | **0.0648** | 0.0515 | **0.00%** | **100.0%** | 66.8 ms | **100.0%** | **0.0001** |
+| GGUF Q4_K_M / GPU | **509.9 MiB** | **96.67%** | **0.9709** | 0.0717 | **0.0450** | **0.00%** | **100.0%** | 64.7 ms | **100.0%** | 0.0133 |
+| GGUF Q4_K_M / CPU | **509.9 MiB** | **96.67%** | **0.9709** | 0.0751 | **0.0455** | **0.00%** | **100.0%** | 148.3 ms | **100.0%** | 0.0134 |
 
 `Sav-2B` の同じ 60 項目ベンチマークと量子化回帰結果です。PyTorch BF16、GGUF BF16、`Q8_0`、`Q4_K_M` のすべてで Accuracy 96.67%（58/60）、Hard-Neg FPR 0.0%、AUROC 1.000、order-flip consistency 100.0%、PyTorch BF16 agreement 100.0% でした。
 
 | Variant | Size | Accuracy | Macro F1 | ECE | Brier | Hard-Neg FPR | Order-flip | P50 latency | Agreement vs PyTorch | Mean KL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | PyTorch BF16 reference | 4,222 MB | 96.67% | 0.9536 | 0.0478 | 0.0608 | 0.00% | 100.0% | 29.4 ms | reference | 0.0000 |
-| GGUF BF16 / GPU | 3,600.8 MB | 96.67% | 0.9536 | 0.0478 | 0.0604 | 0.00% | 100.0% | 81.7 ms | 100.0% | 0.0000 |
-| GGUF Q8_0 / GPU | **1,918.8 MB** | **96.67%** | **0.9536** | 0.0501 | 0.0611 | **0.00%** | **100.0%** | 84.3 ms | **100.0%** | **0.0001** |
-| GGUF Q4_K_M / GPU | **1,225.7 MB** | **96.67%** | **0.9536** | 0.0386 | **0.0490** | **0.00%** | **100.0%** | 82.6 ms | **100.0%** | 0.0058 |
+| GGUF BF16 / GPU | 3,600.8 MiB | 96.67% | 0.9536 | 0.0478 | 0.0604 | 0.00% | 100.0% | 81.7 ms | 100.0% | 0.0000 |
+| GGUF Q8_0 / GPU | **1,918.8 MiB** | **96.67%** | **0.9536** | 0.0501 | 0.0611 | **0.00%** | **100.0%** | 84.3 ms | **100.0%** | **0.0001** |
+| GGUF Q4_K_M / GPU | **1,225.7 MiB** | **96.67%** | **0.9536** | 0.0386 | **0.0490** | **0.00%** | **100.0%** | 82.6 ms | **100.0%** | 0.0058 |
 
 `Sav-4B` の同じ 60 項目ベンチマークでは、4 つの GGUF variant がすべて Accuracy 98.33%（59/60）、Macro F1 0.9775、Hard-Neg FPR 0.0%、AUROC 1.000、order-flip consistency 100.0% でした。6 slice 中 5 slice は Accuracy 100.0%、`ja_core` は 90.0% でした。
 
 | Variant | Size | Accuracy | Macro F1 | ECE | Brier | Hard-Neg FPR | AUROC | Order-flip | P50 latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| GGUF Q8_0 / GPU | **4,397.0 MB** | **98.33%** (59/60) | **0.9775** | **0.0319** | 0.0293 | **0.00%** | **1.000** | **100.0%** | **141.2 ms** |
-| GGUF Q6_K / GPU | **3,398.0 MB** | **98.33%** (59/60) | **0.9775** | 0.0563 | 0.0293 | **0.00%** | **1.000** | **100.0%** | 152.4 ms |
-| GGUF Q5_K_M / GPU | **3,030.9 MB** | **98.33%** (59/60) | **0.9775** | 0.0520 | **0.0277** | **0.00%** | **1.000** | **100.0%** | 148.7 ms |
-| GGUF Q4_K_M / GPU | **2,685.4 MB** | **98.33%** (59/60) | **0.9775** | 0.0586 | 0.0323 | **0.00%** | **1.000** | **100.0%** | 149.7 ms |
+| GGUF Q8_0 / GPU | **4,397.0 MiB** | **98.33%** (59/60) | **0.9775** | **0.0319** | 0.0293 | **0.00%** | **1.000** | **100.0%** | **141.2 ms** |
+| GGUF Q6_K / GPU | **3,398.0 MiB** | **98.33%** (59/60) | **0.9775** | 0.0563 | 0.0293 | **0.00%** | **1.000** | **100.0%** | 152.4 ms |
+| GGUF Q5_K_M / GPU | **3,030.9 MiB** | **98.33%** (59/60) | **0.9775** | 0.0520 | **0.0277** | **0.00%** | **1.000** | **100.0%** | 148.7 ms |
+| GGUF Q4_K_M / GPU | **2,685.4 MiB** | **98.33%** (59/60) | **0.9775** | 0.0586 | 0.0323 | **0.00%** | **1.000** | **100.0%** | 149.7 ms |
+
+`Sav-4B v2` の同じ 60 項目 Safety-JA ベンチマーク結果です。
+
+| Variant | Size | Accuracy | ECE |
+| --- | ---: | ---: | ---: |
+| GGUF Q8_0 / GPU | **4,397.0 MiB** | **98.33%** | **0.0388** |
+| GGUF Q6_K / GPU | **3,398.0 MiB** | **98.33%** | 0.0481 |
+| GGUF Q5_K_M / GPU | **3,030.9 MiB** | **98.33%** | 0.0376 |
+| GGUF Q4_K_M / GPU | **2,685.4 MiB** | 96.67% | — |
+
+`Sav-4B v2 Q8_0` は Hard-Neg FPR 0.0%、Order-Flip 100.0%、P50 latency 143.7 ms でした。
 
 ## 再現コマンド
 
@@ -351,17 +423,17 @@ v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.18
   --max-batch-tokens 4096
 ```
 
-選択的 alpha の例:
+`Sav-4B v2` で採用した選択的 alpha の例:
 
 ```bash
 .venv/bin/python scripts/wise_ft_merge.py \
   --base var/models/base-qwen35-4b \
   --lora-adapter var/models/sav-4b-qlora/adapter \
-  --alpha 0.25 \
-  --alpha-ssm 0.10 \
-  --alpha-attn 0.25 \
-  --alpha-mlp 0.25 \
-  --output-dir var/models/sav-4b-selective/merged
+  --alpha 0.35 \
+  --alpha-ssm 0.40 \
+  --alpha-attn 0.65 \
+  --alpha-mlp 0.12 \
+  --output-dir var/models/sav-4b-v2-selective/merged
 ```
 
 ### WiSE-FT merge + 温度較正（full-parameter checkpoint）
@@ -392,11 +464,38 @@ v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.18
 
 このコマンドは BF16、Q8_0、Q4_K_M の GGUF を生成し、GPU 3 variant と CPU `Q4_K_M` の 60 項目回帰結果を `var/gguf_v2/quantization_regression.json` に書き込みます。
 
+### JevBench-231 と Sealed-Proxy v1 の評価
+
+PyTorch backend で `twice_max_tokens` と TTA を明示する例:
+
+```bash
+.venv/bin/python eval/jevbench_eval.py \
+  --backend torch \
+  --model var/models/sav-4b-v2/merged \
+  --twice-max-tokens 6000 \
+  --tta-rotations 0 \
+  --output var/eval/jevbench_sav_4b_v2.json
+
+.venv/bin/python eval/sealed_proxy.py build \
+  --output var/eval/sealed_proxy_v1.jsonl
+
+.venv/bin/python eval/sealed_proxy.py eval \
+  --backend torch \
+  --model var/models/sav-4b-v2/merged \
+  --dataset var/eval/sealed_proxy_v1.jsonl \
+  --twice-max-tokens 6000 \
+  --tta-rotations 0 \
+  --compare-jevbench var/eval/jevbench_sav_4b_v2.json \
+  --output var/eval/sealed_proxy_sav_4b_v2.json
+```
+
+`--tta-gate-confidence` を指定すると gated TTA を評価できます。GGUF / `llama-server` 構成では、これらの値は HTTP client 側ではなく `scripts/serve_gguf.sh` または `scripts/serve_cascade.sh` から起動した server 側で設定します。
+
 ### サーバー起動
 
 ```bash
 ./scripts/serve_gguf.sh       # single GGUF（既定 Sav-0.8B v2 Q8_0）
-./scripts/serve_cascade.sh    # System-1 -> System-2 cascade（Sav-0.8B v2 -> Sav-4B / fallback Sav-2B）
+./scripts/serve_cascade.sh    # System-1 -> System-2 cascade（Sav-0.8B v2 -> Sav-4B v2 / fallback Sav-4B v1 -> Sav-2B）
 ```
 
 ## ディレクトリ構成
@@ -404,6 +503,6 @@ v2 WiSE-FT の較正前の測定値は Accuracy 87.57%、ECE 0.0385、Brier 0.18
 - `sav/`: `/v1/systemone` スキーマ、プロンプトコンパイラ、推論エンジン（Mock / PyTorch / `llama.cpp` / Cascade）、FastAPI サーバー、`SavClient` SDK・`sav-check` CLI、内蔵 Playground WebUI。
 - `data/`: 統一スキーマ、重複・ベンチ漏洩除外フィルタ、synthetic / hard-reasoning / public HF データビルダー。
 - `train/`: 候補ロジット適正スコア則損失、Piccolo-4B distillation、full-parameter SFT、LoRA / QLoRA、Stage-2 RLCD、ローカル・クラウド学習スクリプト。
-- `eval/`: 較正指標（ECE / Brier / AUROC / FPR@95TPR / order-flip consistency）、60 項目診断ベンチ、JevBench-231 評価ランナー。
+- `eval/`: 較正指標（ECE / Brier / AUROC / FPR@95TPR / order-flip consistency）、60 項目診断ベンチ、JevBench-231 評価ランナー、frozen Sealed-Proxy v1 OOD suite（`eval/sealed_proxy.py`）。
 - `scripts/`: WiSE-FT merge、LoRA adapter merge、GGUF export と量子化回帰、ワンコマンド serving。
 - `tests/`: レイアウト、サーバー、WebUI、指標、損失、データ基盤、学習、較正、GGUF 回帰、E2E 統合テスト。

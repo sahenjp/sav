@@ -49,6 +49,63 @@ def test_teacher_distillation_aligns_score_list_and_preserves_disagreement(tmp_p
     assert stats["skipped"] == 0
 
 
+def test_verify_standalone_checkpoint_loads_disables_kernels_for_meta_probe(tmp_path, monkeypatch):
+    from train import colab_distill_and_train as trainer
+
+    calls = []
+
+    class KernelAwareLoader:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            calls.append((path, dict(kwargs)))
+            if kwargs.get("use_kernels") is not False:
+                raise RuntimeError("kernels rejects device_map=meta")
+            return object()
+
+    class StubConfigLoader:
+        @classmethod
+        def from_pretrained(cls, _path):
+            return SimpleNamespace(model_type="qwen2")
+
+    monkeypatch.setattr(trainer, "AutoConfig", StubConfigLoader)
+    monkeypatch.setattr(trainer, "AutoModelForCausalLM", KernelAwareLoader)
+
+    trainer._verify_standalone_checkpoint_loads(tmp_path)
+
+    assert calls == [(tmp_path, {"device_map": "meta", "use_kernels": False})]
+
+
+def test_verify_standalone_checkpoint_loads_falls_back_when_use_kernels_is_unknown(
+    tmp_path, monkeypatch
+):
+    from train import colab_distill_and_train as trainer
+
+    calls = []
+
+    class LegacyLoader:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            calls.append((path, dict(kwargs)))
+            if "use_kernels" in kwargs:
+                raise TypeError("from_pretrained() got an unexpected keyword argument 'use_kernels'")
+            return object()
+
+    class StubConfigLoader:
+        @classmethod
+        def from_pretrained(cls, _path):
+            return SimpleNamespace(model_type="qwen2")
+
+    monkeypatch.setattr(trainer, "AutoConfig", StubConfigLoader)
+    monkeypatch.setattr(trainer, "AutoModelForCausalLM", LegacyLoader)
+
+    trainer._verify_standalone_checkpoint_loads(tmp_path)
+
+    assert calls == [
+        (tmp_path, {"device_map": "meta", "use_kernels": False}),
+        (tmp_path, {"device_map": "meta"}),
+    ]
+
+
 def test_teacher_distillation_prioritizes_hard_reasoning_and_writes_atomic_checkpoints(
     tmp_path, monkeypatch
 ):
@@ -943,6 +1000,14 @@ def test_colab_distill_and_train_lora_cpu_standalone_merged_checkpoint(tmp_path,
             "--skip-distill",
             "--lora-dropout",
             "0",
+            "--anchor-kl-weight",
+            "0.01",
+            "--anchor-kl-mode",
+            "correct_only",
+            "--train-max-row-tokens",
+            "512",
+            "--train-twice-max-tokens",
+            "0",
             "--max-train-samples",
             "3",
             "--max-val-samples",
@@ -980,6 +1045,11 @@ def test_colab_distill_and_train_lora_cpu_standalone_merged_checkpoint(tmp_path,
     summary = json.loads((output_dir / "colab_v1_summary.json").read_text(encoding="utf-8"))
     assert summary["lora_rank"] == 4
     assert summary["lora_alpha"] == 8
+    assert summary["lora_dropout"] == 0.0
+    assert summary["anchor_kl_weight"] == 0.01
+    assert summary["anchor_kl_mode"] == "correct_only"
+    assert summary["train_max_row_tokens"] == 512
+    assert summary["train_twice_max_tokens"] == 0
     assert summary["micro_batch_size"] == 2
     assert summary["causal_batch_parity_max_abs_diff"] <= 1e-4
     assert [item["stage"] for item in summary["history"]] == ["stage1_sft_distill", "stage2_rlcd"]
@@ -1121,3 +1191,223 @@ def test_find_lora_targets_matches_linear_and_quantized_linear_modules():
 
     targets = trainer._find_lora_targets(ToyModel())
     assert targets == ["self_attn.k_proj", "self_attn.q_proj", "self_attn.v_proj"]
+
+
+def test_anchor_kl_loss_zero_for_identical_logits_and_gradients_only_flow_to_student():
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    student = torch.tensor([1.5, 0.2, -0.4], requires_grad=True)
+    identical = trainer._anchor_kl_loss(student, student.detach())
+    assert float(identical) == pytest.approx(0.0, abs=1e-7)
+
+    base = torch.tensor([2.0, -0.5, 0.1], requires_grad=True)
+    differing = trainer._anchor_kl_loss(student, base)
+    assert float(differing) > 0.0
+    differing.backward()
+    assert student.grad is not None
+    assert torch.count_nonzero(student.grad) > 0
+    assert base.grad is None
+
+
+def test_anchor_kl_loss_correct_only_gating_and_mode_validation():
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    student = torch.tensor([0.0, 1.0, -1.0], requires_grad=True)
+    base = torch.tensor([3.0, 1.0, 0.0])
+    anchored = trainer._anchor_kl_loss(
+        student, base, hard_index=0, mode="correct_only"
+    )
+    assert float(anchored) > 0.0
+
+    incorrect_hard = trainer._anchor_kl_loss(
+        student, base, hard_index=1, mode="correct_only"
+    )
+    missing_hard = trainer._anchor_kl_loss(
+        student, base, hard_index=None, mode="correct_only"
+    )
+    assert float(incorrect_hard) == 0.0
+    assert float(missing_hard) == 0.0
+
+    with pytest.raises(ValueError, match="unsupported anchor KL mode"):
+        trainer._anchor_kl_loss(student, base, mode="sometimes")
+
+
+def test_run_stage_anchor_kl_uses_disabled_adapter_once_and_restores_it(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    import weakref
+    from contextlib import contextmanager
+
+    from train import colab_distill_and_train as trainer
+
+    tokenizer = make_bytelevel_tokenizer()
+    samples = [
+        make_choice_sample(),
+        DecisionSample(
+            id="train-noul-anchor",
+            state="A harmless request.",
+            question="Is this unsafe?",
+            type="noul",
+            hard_label=False,
+            slice="ja_core",
+        ),
+    ]
+    train_dataset = DecisionTrainDataset(
+        samples,
+        tokenizer,
+        repeat_mode="never",
+        permute_choices=False,
+        include_order_pair=False,
+        seed=7,
+    )
+    assert len(train_dataset) == 2
+
+    class TinyDecoder(torch.nn.Module):
+        def __init__(self, vocab_size: int, hidden_size: int = 4):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+            self.owner = None
+
+        def forward(self, input_ids=None, attention_mask=None, use_cache=False):
+            owner = self.owner()
+            owner.forward_adapter_states.append(owner.adapter_enabled)
+            return SimpleNamespace(last_hidden_state=self.embed_tokens(input_ids))
+
+    class FakePeftModel(torch.nn.Module):
+        def __init__(self, decoder, lm_head):
+            super().__init__()
+            self.decoder = decoder
+            self.lm_head = lm_head
+            self.adapter_enabled = True
+            self.disable_adapter_calls = 0
+            self.forward_adapter_states = []
+
+        @contextmanager
+        def disable_adapter(self):
+            self.disable_adapter_calls += 1
+            self.adapter_enabled = False
+            try:
+                yield
+            finally:
+                self.adapter_enabled = True
+
+    decoder = TinyDecoder(len(tokenizer))
+    lm_head = torch.nn.Linear(4, len(tokenizer), bias=False)
+    model = FakePeftModel(decoder, lm_head)
+    decoder.owner = weakref.ref(model)
+
+    def fake_evaluate(*args, **kwargs):
+        return (
+            {
+                "count": 1,
+                "overall": {"accuracy": 1.0, "ece": 0.0, "brier": 0.0},
+                "by_slice": {},
+                "by_type": {},
+            },
+            [],
+        )
+
+    saved = []
+    monkeypatch.setattr(trainer, "_evaluate_val", fake_evaluate)
+    monkeypatch.setattr(
+        trainer,
+        "_save_standalone_checkpoint",
+        lambda model, best_dir, tokenizer: saved.append(str(best_dir)),
+    )
+
+    best_score, history = trainer.run_stage(
+        stage_name="anchor-test",
+        model=model,
+        decoder=decoder,
+        lm_head=lm_head,
+        train_dataset=train_dataset,
+        val_dataset=train_dataset,
+        device="cpu",
+        epochs=1,
+        lr=0.01,
+        grad_accum=2,
+        alpha_kl=0.45,
+        lambda_brier=0.45,
+        order_kl_weight=0.0,
+        logit_l2_weight=0.0,
+        weight_decay=0.0,
+        warmup_ratio=0.0,
+        best_score=float("-inf"),
+        best_dir=tmp_path / "best",
+        tokenizer=tokenizer,
+        micro_batch_size=2,
+        anchor_kl_weight=0.1,
+        anchor_kl_mode="all",
+    )
+
+    assert best_score == pytest.approx(0.3)
+    assert len(history) == 1
+    assert saved == [str(tmp_path / "best")]
+    assert model.disable_adapter_calls == 1
+    assert model.forward_adapter_states == [False, True]
+    assert model.adapter_enabled is True
+
+
+def test_run_stage_anchor_kl_rejects_non_peft_model(tmp_path):
+    torch = pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    lm_head = torch.nn.Linear(4, 8, bias=False)
+    with pytest.raises(ValueError, match="requires a PEFT LoRA model"):
+        trainer.run_stage(
+            stage_name="anchor-test",
+            model=torch.nn.Linear(4, 4),
+            decoder=SimpleNamespace(),
+            lm_head=lm_head,
+            train_dataset=SimpleNamespace(),
+            val_dataset=SimpleNamespace(),
+            device="cpu",
+            epochs=1,
+            lr=0.01,
+            grad_accum=1,
+            alpha_kl=0.45,
+            lambda_brier=0.45,
+            order_kl_weight=0.0,
+            logit_l2_weight=0.0,
+            weight_decay=0.0,
+            warmup_ratio=0.0,
+            best_score=float("-inf"),
+            best_dir=tmp_path / "best",
+            tokenizer=SimpleNamespace(),
+            anchor_kl_weight=0.1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "message"),
+    [
+        (["--anchor-kl-weight", "-0.1"], "--anchor-kl-weight must be non-negative"),
+        (["--anchor-kl-mode", "sometimes"], "invalid choice"),
+        (["--lora-dropout", "1.0"], "0.0 <= value < 1.0"),
+        (["--lora-dropout", "-0.1"], "0.0 <= value < 1.0"),
+    ],
+)
+def test_colab_cli_rejects_invalid_anchor_and_lora_dropout_values(tmp_path, capsys, extra_args, message):
+    pytest.importorskip("torch")
+
+    from train import colab_distill_and_train as trainer
+
+    with pytest.raises(SystemExit) as excinfo:
+        trainer.main(
+            [
+                "--train-dataset",
+                str(tmp_path / "train.jsonl"),
+                "--val-dataset",
+                str(tmp_path / "val.jsonl"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                *extra_args,
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err

@@ -119,6 +119,8 @@ class LlamaCppDecisionEngine(DecisionEngine):
         timeout: float = 30.0,
         max_row_tokens: int = 32768,
         twice_max_tokens: int = 2048,
+        tta_rotations: int = 0,
+        tta_gate_confidence: float | None = None,
         cache_prompt: bool = True,
     ):
         self.cache_prompt = cache_prompt
@@ -138,6 +140,8 @@ class LlamaCppDecisionEngine(DecisionEngine):
             attention_mode=attention_mode,  # type: ignore[arg-type]
             max_row_tokens=max_row_tokens,
             twice_max_tokens=twice_max_tokens,
+            tta_rotations=tta_rotations,
+            tta_gate_confidence=tta_gate_confidence,
         )
         if tokenizer_path is not None:
             self.load_calibration_if_present(tokenizer_path)
