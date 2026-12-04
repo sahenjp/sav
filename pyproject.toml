@@ -36,9 +36,14 @@ dev = [
 qlora = [
     "bitsandbytes>=0.46.0",
 ]
+openai = [
+    "transformers>=4.57.0",
+    "sentencepiece>=0.2.0",
+]
 
 [project.scripts]
 sav-serve = "sav.server:main"
+sav-env = "sav.runtime:main"
 sav-eval = "eval.run_eval:main"
 sav-check = "sav.client:main"
 

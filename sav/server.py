@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .engine.base import DecisionEngine
+from .runtime import detect_torch_device
 from .schema import SystemOneRequest, SystemOneResponse
 from .ui import PLAYGROUND_HTML
 
@@ -25,6 +28,28 @@ def _percentile(values: list[float], percentile: float) -> float:
     upper = min(lower + 1, len(ordered) - 1)
     fraction = position - lower
     return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
+def _redact_url(url: str) -> str:
+    """Strip username, password, query, and fragment from a service URL.
+
+    Preserves ``scheme://hostname[:port]/path`` (IPv6 hosts keep their
+    brackets) so ``/health`` can report the endpoint it talks to without
+    leaking credentials embedded in the URL.
+    """
+    url = (url or "").strip()
+    if not url:
+        return ""
+    try:
+        if "://" not in url:
+            parts = urlsplit("//" + url)
+            clean_netloc = parts.netloc.rsplit("@", 1)[-1]
+            return f"{clean_netloc}{parts.path}"
+        parts = urlsplit(url)
+        hostport = parts.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parts.scheme, hostport, parts.path, "", ""))
+    except ValueError:
+        return "<redacted>"
 
 
 def create_app(engine: DecisionEngine) -> FastAPI:
@@ -80,6 +105,13 @@ def create_app(engine: DecisionEngine) -> FastAPI:
         if engine.backend == "cascade":
             payload["cascade_threshold"] = getattr(engine, "threshold", None)
             payload["cascade_max_fast_tokens"] = getattr(engine, "max_fast_tokens", None)
+        if engine.backend == "openai":
+            openai_url = getattr(engine, "base_url", None)
+            payload["openai_url"] = _redact_url(openai_url) if openai_url else openai_url
+        if engine.backend == "llamacpp":
+            llama_url = getattr(engine, "base_url", None)
+            if llama_url:
+                payload["llama_url"] = _redact_url(llama_url)
         if getattr(engine, "load_in_4bit", False):
             payload["load_in_4bit"] = True
         return payload
@@ -105,16 +137,31 @@ def create_app(engine: DecisionEngine) -> FastAPI:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Serve the Sav System-1 /v1/systemone API")
     parser.add_argument(
-        "--backend", choices=["mock", "torch", "llamacpp", "loop", "cascade"], default="mock"
+        "--backend", choices=["mock", "torch", "llamacpp", "loop", "cascade", "openai"], default="mock"
     )
     parser.add_argument("--model", default="sav-0.8b")
     parser.add_argument("--attention-mode", choices=["causal", "bidirectional_prompt"], default="causal")
-    parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Compute device for torch/loop backends; 'auto' detects cuda/mps/cpu",
+    )
     parser.add_argument("--dtype", default=None)
     parser.add_argument("--num-loops", type=int, default=None, help="Override loop depth for loop backend")
     parser.add_argument("--adaptive-threshold", type=float, default=None, help="Adaptive stopper threshold for loop backend")
     parser.add_argument("--llama-url", default="http://127.0.0.1:8081")
-    parser.add_argument("--tokenizer", default=None, help="HF tokenizer path for llamacpp backend")
+    parser.add_argument("--tokenizer", default=None, help="HF tokenizer path for llamacpp/openai backends")
+    parser.add_argument("--openai-url", default="http://127.0.0.1:8001/v1")
+    parser.add_argument(
+        "--openai-api-key",
+        default=None,
+        help="API key for the openai backend (falls back to SAV_OPENAI_API_KEY)",
+    )
+    parser.add_argument(
+        "--openai-text-prompt",
+        action="store_true",
+        help="Send decoded text instead of token ids for the openai backend",
+    )
     parser.add_argument("--fast-llama-url", default="http://127.0.0.1:8081")
     parser.add_argument("--fast-tokenizer", default=None, help="HF tokenizer path for the cascade fast model")
     parser.add_argument("--heavy-llama-url", default="http://127.0.0.1:8082")
@@ -128,6 +175,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
+
+    if args.device == "auto":
+        args.device = detect_torch_device()
 
     if not 0.0 <= args.cascade_threshold <= 1.0:
         parser.error("--cascade-threshold must be between 0.0 and 1.0")
@@ -178,6 +228,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             dtype=args.dtype,
             num_loops=args.num_loops,
             adaptive_threshold=args.adaptive_threshold,
+        )
+    elif args.backend == "openai":
+        from .engine.openai_engine import OpenAIDecisionEngine
+
+        engine = OpenAIDecisionEngine(
+            args.openai_url,
+            model=args.model,
+            tokenizer_path=args.tokenizer,
+            api_key=args.openai_api_key or os.environ.get("SAV_OPENAI_API_KEY"),
+            attention_mode=args.attention_mode,
+            twice_max_tokens=args.twice_max_tokens,
+            tta_rotations=args.tta_rotations,
+            tta_gate_confidence=args.tta_gate_confidence,
+            send_token_ids=not args.openai_text_prompt,
         )
     elif args.backend == "cascade":
         from .engine.cascade_engine import CascadeDecisionEngine

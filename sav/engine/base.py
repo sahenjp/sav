@@ -172,6 +172,10 @@ class DecisionEngine(ABC):
     def _candidate_logits(self, row: CompiledRow) -> Sequence[float]:
         """Return logits in exactly ``row.option_keys`` order."""
 
+    def _candidate_logits_batch(self, rows: Sequence[CompiledRow]) -> list[Sequence[float]]:
+        """Return candidate logits for several rows, batched when the engine supports it."""
+        return [self._candidate_logits(row) for row in rows]
+
     def temperature_for(self, req: SystemOneRequest, kind: str, num_options: int | None = None) -> float:
         if req.temperature is not None:
             return req.temperature
@@ -257,17 +261,27 @@ class DecisionEngine(ABC):
         rows, meta = self.layout.compile_request(req)
         answers = {}
         extra_input_tokens = 0
-        for row in rows:
-            temperature = self.temperature_for(req, row.kind, len(row.option_keys))
-            logits = self._candidate_logits(row)
-            if self.tta_rotations > 0 and row.kind == "choice" and len(row.option_keys) >= 2:
-                logits, rotated_tokens = self._choice_tta_logits(req, row, logits, temperature)
-                extra_input_tokens += rotated_tokens
-            answers[row.question_id] = logits_to_answer(
-                row,
-                logits,
-                temperature=temperature,
-            )
+        if self.tta_rotations == 0 and len(rows) > 1:
+            batch_logits = self._candidate_logits_batch(rows)
+            for row, logits in zip(rows, batch_logits, strict=True):
+                temperature = self.temperature_for(req, row.kind, len(row.option_keys))
+                answers[row.question_id] = logits_to_answer(
+                    row,
+                    logits,
+                    temperature=temperature,
+                )
+        else:
+            for row in rows:
+                temperature = self.temperature_for(req, row.kind, len(row.option_keys))
+                logits = self._candidate_logits(row)
+                if self.tta_rotations > 0 and row.kind == "choice" and len(row.option_keys) >= 2:
+                    logits, rotated_tokens = self._choice_tta_logits(req, row, logits, temperature)
+                    extra_input_tokens += rotated_tokens
+                answers[row.question_id] = logits_to_answer(
+                    row,
+                    logits,
+                    temperature=temperature,
+                )
 
         latency_ms = (time.perf_counter() - started) * 1000.0
         return SystemOneResponse(

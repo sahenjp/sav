@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from sav.engine.base import logits_to_answer, softmax_temperature
 from sav.engine.llamacpp_engine import extract_candidate_logits_from_completion
 from sav.engine.mock_engine import MockDecisionEngine, MockTokenizer
-from sav.layout import DecisionLayout, annotate_indices, render_state
+from sav.layout import DecisionLayout, annotate_indices, render_question, render_state
 from sav.schema import ChoiceQuestion, ScoreQuestion, SystemOneRequest
 
 
@@ -246,3 +246,83 @@ def test_extract_candidate_logits_from_completion_prob_fallback_and_missing_erro
 
     with pytest.raises(ValueError, match="missing"):
         extract_candidate_logits_from_completion(payload, [7, 9], bias=50.0)
+
+
+class CountingTokenizer(MockTokenizer):
+    """Mock tokenizer that counts ``encode`` calls to detect redundant tokenization."""
+
+    def __init__(self):
+        super().__init__()
+        self.encode_calls = 0
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        self.encode_calls += 1
+        return super().encode(text, add_special_tokens=add_special_tokens)
+
+
+def test_repeat_auto_long_prompt_skips_second_state_tokenization():
+    tokenizer = CountingTokenizer()
+    layout = DecisionLayout(tokenizer, twice_max_tokens=10)
+    long_state = {"text": "a fairly long state " * 40}
+
+    before = tokenizer.encode_calls
+    rows_never, meta_never = layout.compile_request(make_request(state=long_state, repeat_mode="never"))
+    never_calls = tokenizer.encode_calls - before
+
+    before = tokenizer.encode_calls
+    rows_auto, meta_auto = layout.compile_request(make_request(state=long_state, repeat_mode="auto"))
+    auto_calls = tokenizer.encode_calls - before
+
+    assert auto_calls == never_calls
+    assert not meta_auto["repeated"]
+    assert not any(row.repeated for row in rows_auto)
+    assert meta_auto["request_once_tokens"] == meta_never["request_once_tokens"]
+    assert meta_auto["input_tokens"] == meta_never["input_tokens"]
+    assert [row.input_ids for row in rows_auto] == [row.input_ids for row in rows_never]
+
+
+def test_repeat_always_and_short_auto_tokenize_state_exactly_once_more():
+    tokenizer = CountingTokenizer()
+    layout = DecisionLayout(tokenizer, twice_max_tokens=1_000_000)
+    request = make_request(repeat_mode="always")
+    texts = [render_question(question)[0] for question in request.questions.values()]
+    context_ids = layout.context(request.state, texts)
+    again_ids = layout.again(request.state, texts)
+
+    before = tokenizer.encode_calls
+    rows_never, _ = layout.compile_request(make_request(repeat_mode="never"))
+    never_calls = tokenizer.encode_calls - before
+
+    before = tokenizer.encode_calls
+    rows_always, meta_always = layout.compile_request(request)
+    always_calls = tokenizer.encode_calls - before
+
+    # one extra tokenization of the state, plus re-encoded question/options per row
+    assert always_calls == never_calls + 1 + 2 * len(request.questions)
+    assert meta_always["repeated"] and all(row.repeated for row in rows_always)
+    tail_len = len(layout.tail) + len(layout.answer)
+    for row_never, row_always in zip(rows_never, rows_always, strict=True):
+        once_ids = row_never.input_ids[len(context_ids) : -tail_len]
+        assert row_always.input_ids == (
+            context_ids + once_ids + again_ids + once_ids + layout.tail + layout.answer
+        )
+
+    before = tokenizer.encode_calls
+    rows_auto, meta_auto = layout.compile_request(make_request(repeat_mode="auto"))
+    assert tokenizer.encode_calls - before == never_calls + 1 + 2 * len(request.questions)
+    assert meta_auto["repeated"]
+    assert [row.input_ids for row in rows_auto] == [row.input_ids for row in rows_always]
+
+
+def test_repeat_auto_skips_when_any_twice_row_would_overflow_max_row_tokens():
+    probe = DecisionLayout(MockTokenizer(), max_row_tokens=10**9, twice_max_tokens=10**9)
+    rows_once, _ = probe.compile_request(make_request(repeat_mode="never"))
+    rows_twice, _ = probe.compile_request(make_request(repeat_mode="always"))
+    twice_len = max(len(row.input_ids) for row in rows_twice)
+    assert twice_len > max(len(row.input_ids) for row in rows_once)
+
+    layout = DecisionLayout(MockTokenizer(), max_row_tokens=twice_len - 1, twice_max_tokens=10**9)
+    rows, meta = layout.compile_request(make_request(repeat_mode="auto"))
+    assert not meta["repeated"]
+    assert not any(row.repeated for row in rows)
+    assert [row.input_ids for row in rows] == [row.input_ids for row in rows_once]

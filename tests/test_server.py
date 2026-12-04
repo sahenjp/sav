@@ -1,4 +1,5 @@
 import inspect
+import json
 import sys
 from pathlib import Path
 from typing import ClassVar
@@ -863,3 +864,187 @@ def test_server_rejects_cascade_max_fast_tokens_for_non_cascade_backends(capsys)
     error_output = capsys.readouterr().err
     assert "--cascade-max-fast-tokens" in error_output
     assert "only supported with --backend cascade" in error_output
+
+
+
+def test_server_openai_backend_cli_wiring(monkeypatch):
+    import uvicorn
+
+    import sav.engine.openai_engine as openai_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(openai_module, "OpenAIDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(
+        [
+            "--backend",
+            "openai",
+            "--model",
+            "sav-openai",
+            "--tokenizer",
+            "tokenizer-dir",
+            "--openai-url",
+            "http://127.0.0.1:9001/v1",
+            "--openai-api-key",
+            "sk-cli",
+            "--twice-max-tokens",
+            "555",
+        ]
+    )
+
+    engine = FakeCliEngine.instances[0]
+    assert engine.args == ("http://127.0.0.1:9001/v1",)
+    assert engine.kwargs["model"] == "sav-openai"
+    assert engine.kwargs["tokenizer_path"] == "tokenizer-dir"
+    assert engine.kwargs["api_key"] == "sk-cli"
+    assert engine.kwargs["send_token_ids"] is True
+    assert engine.kwargs["twice_max_tokens"] == 555
+    assert engine.closed
+
+
+def test_server_openai_backend_env_api_key_and_text_prompt(monkeypatch):
+    import uvicorn
+
+    import sav.engine.openai_engine as openai_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(openai_module, "OpenAIDecisionEngine", FakeCliEngine)
+    monkeypatch.setenv("SAV_OPENAI_API_KEY", "sk-env")
+    FakeCliEngine.instances = []
+
+    server_main(["--backend", "openai", "--openai-text-prompt"])
+    env_engine = FakeCliEngine.instances[0]
+    assert env_engine.args == ("http://127.0.0.1:8001/v1",)
+    assert env_engine.kwargs["api_key"] == "sk-env"
+    assert env_engine.kwargs["send_token_ids"] is False
+    assert env_engine.closed
+
+    FakeCliEngine.instances = []
+    server_main(
+        ["--backend", "openai", "--openai-api-key", "sk-cli", "--openai-text-prompt"]
+    )
+    cli_engine = FakeCliEngine.instances[0]
+    assert cli_engine.kwargs["api_key"] == "sk-cli"
+    assert cli_engine.kwargs["send_token_ids"] is False
+
+
+def test_health_reports_openai_url_for_openai_backend():
+    from sav.engine.openai_engine import OpenAIDecisionEngine
+
+    engine = OpenAIDecisionEngine(
+        "http://127.0.0.1:8001/v1",
+        model="sav-openai",
+        tokenizer=MockTokenizer(),
+    )
+    try:
+        client = TestClient(create_app(engine))
+        body = client.get("/health").json()
+        assert body["backend"] == "openai"
+        assert body["openai_url"] == "http://127.0.0.1:8001/v1"
+        assert body["model"] == "sav-openai"
+    finally:
+        engine.close()
+
+
+def test_redact_url_strips_credentials_query_and_fragment():
+    from sav.server import _redact_url
+
+    assert (
+        _redact_url("http://user:secret@127.0.0.1:8001/v1?api_key=urlsecret#frag")
+        == "http://127.0.0.1:8001/v1"
+    )
+    assert _redact_url("http://[2001:db8::1]:8001/v1") == "http://[2001:db8::1]:8001/v1"
+    assert (
+        _redact_url("http://user:pass@[2001:db8::1]/v1?key=x") == "http://[2001:db8::1]/v1"
+    )
+    assert _redact_url("http://127.0.0.1:8001/v1") == "http://127.0.0.1:8001/v1"
+    assert _redact_url("not-a-url") == "not-a-url"
+    assert _redact_url("") == ""
+    assert _redact_url("   ") == ""
+
+
+def test_redact_url_is_fail_closed_on_invalid_port():
+    from sav.server import _redact_url
+
+    # Out-of-range port used to raise inside .port and leak the raw URL.
+    redacted = _redact_url("http://user:secret@host:99999/v1?api_key=urlsecret#frag")
+    assert redacted == "http://host:99999/v1"
+    assert "secret" not in redacted
+    assert "urlsecret" not in redacted
+    assert "frag" not in redacted
+
+
+def test_redact_url_handles_schemeless_userinfo():
+    from sav.server import _redact_url
+
+    redacted = _redact_url("user:secret@host/v1?api_key=urlsecret#frag")
+    assert redacted == "host/v1"
+    assert "secret" not in redacted
+    assert "urlsecret" not in redacted
+    assert "frag" not in redacted
+
+
+def test_health_redacts_credentials_embedded_in_openai_url():
+    from sav.engine.openai_engine import OpenAIDecisionEngine
+
+    engine = OpenAIDecisionEngine(
+        "http://user:secret@127.0.0.1:8001/v1?api_key=urlsecret#frag",
+        model="sav-openai",
+        tokenizer=MockTokenizer(),
+    )
+    try:
+        client = TestClient(create_app(engine))
+        response = client.get("/health")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["openai_url"] == "http://127.0.0.1:8001/v1"
+        raw = json.dumps(body)
+        assert "secret" not in raw
+        assert "urlsecret" not in raw
+        assert "user:" not in raw
+    finally:
+        engine.close()
+
+
+def test_health_redacts_llama_url_for_llamacpp_backend():
+    engine = LlamaCppDecisionEngine(
+        "http://user:secret@127.0.0.1:8081",
+        tokenizer=MockTokenizer(),
+    )
+    try:
+        client = TestClient(create_app(engine))
+        body = client.get("/health").json()
+        assert body["backend"] == "llamacpp"
+        assert body["llama_url"] == "http://127.0.0.1:8081"
+        assert "secret" not in json.dumps(body)
+    finally:
+        engine.close()
+
+
+def test_server_torch_device_auto_resolves_before_engine(monkeypatch):
+    import uvicorn
+
+    import sav.engine.torch_engine as torch_module
+    import sav.server as server_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch_module, "TorchDecisionEngine", FakeCliEngine)
+    monkeypatch.setattr(server_module, "detect_torch_device", lambda: "cuda")
+    FakeCliEngine.instances = []
+
+    server_main(["--backend", "torch", "--device", "auto"])
+
+    torch_engine = FakeCliEngine.instances[0]
+    assert torch_engine.kwargs["device"] == "cuda"
+    assert torch_engine.closed
+
+
+def test_server_torch_device_auto_on_cpu_rejects_load_in_4bit(monkeypatch, capsys):
+    import sav.server as server_module
+
+    monkeypatch.setattr(server_module, "detect_torch_device", lambda: "cpu")
+    with pytest.raises(SystemExit) as exc_info:
+        server_main(["--backend", "torch", "--device", "auto", "--load-in-4bit"])
+    assert exc_info.value.code == 2
+    assert "--load-in-4bit" in capsys.readouterr().err

@@ -249,29 +249,37 @@ class DecisionLayout:
         }
         texts = [view[0] for view in question_views.values()] if req.layout == "header" else None
         context_ids = self.context(req.state, texts)
-        again_ids = self.again(req.state, texts) if req.repeat_mode != "never" else None
 
-        pieces: list[tuple[str, str, list[str], list[float] | None, list[int], list[int] | None]] = []
+        pieces: list[tuple[str, str, list[str], list[float] | None, list[int], str, list[str]]] = []
         for question_id, question in req.questions.items():
             question_text, option_texts, option_keys, score_values = question_views[question_id]
             once_ids = self.question(question_text, option_texts)
-            twice_ids = self.question(question_text, option_texts, again_ids) if again_ids else None
-            pieces.append((question_id, question.type, option_keys, score_values, once_ids, twice_ids))
+            pieces.append((question_id, question.type, option_keys, score_values, once_ids, question_text, option_texts))
 
         once_tokens = len(context_ids) + sum(len(piece[4]) for piece in pieces)
         if req.repeat_mode == "always":
             repeated = True
         elif req.repeat_mode == "auto":
-            repeated = once_tokens <= self.twice_max_tokens and all(
-                piece[5] is not None and len(context_ids) + len(piece[5]) <= self.max_row_tokens
-                for piece in pieces
-            )
+            repeated = once_tokens <= self.twice_max_tokens
         else:
             repeated = False
 
+        twice_ids: list[list[int] | None] = [None] * len(pieces)
+        if repeated:
+            # Tokenize the state a second time only once some row will actually repeat it.
+            again_ids = self.again(req.state, texts)
+            built_twice = [self.question(piece[5], piece[6], again_ids) for piece in pieces]
+            if req.repeat_mode == "auto" and not all(
+                len(context_ids) + len(row_twice_ids) <= self.max_row_tokens for row_twice_ids in built_twice
+            ):
+                repeated = False
+            else:
+                twice_ids = built_twice
+
         rows: list[CompiledRow] = []
-        for question_id, kind, option_keys, score_values, once_ids, twice_ids in pieces:
-            input_ids = list(context_ids) + (twice_ids if repeated and twice_ids is not None else once_ids)
+        for piece, row_twice_ids in zip(pieces, twice_ids, strict=True):
+            question_id, kind, option_keys, score_values, once_ids = piece[:5]
+            input_ids = list(context_ids) + (row_twice_ids if repeated and row_twice_ids is not None else once_ids)
             if len(input_ids) > self.max_row_tokens:
                 raise ValueError(
                     f"compiled row for question {question_id!r} has {len(input_ids)} tokens, "

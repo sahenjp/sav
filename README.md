@@ -15,7 +15,11 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B v2`** を�
 - **小型 artifact**: `Sav-0.8B` は `Q8_0` で 774.2 MiB、`Q4_K_M` で 509.9 MiB、`Sav-2B` は `Q8_0` で 1,918.8 MiB・`Q6_K` で 1,484.3 MiB・`Q5_K_M` で 1,351.1 MiB・`Q4_K_M` で 1,225.7 MiB、`Sav-4B v2` は `Q8_0` で 4,397.0 MiB（4.61 GB）・`Q6_K` で 3,398.0 MiB（3.56 GB）・`Q5_K_M` で 3,030.9 MiB（3.18 GB）・`Q4_K_M` で 2,685.4 MiB（2.82 GB）です。8 GB VRAM の GPU や CPU 単体でのローカル推論を対象にしています。
 - **System-1 -> System-2 Cascade Router**: `--backend cascade` で fast model の top-label 確率がしきい値を下回る質問だけを heavy model に再問い合わせします。`--cascade-max-fast-tokens` を設定すると、推定 prompt 長が上限を超える質問は fast engine を bypass して heavy model に直接ルーティングします。`scripts/serve_cascade.sh` は `sav-4b-v3` artifact が存在する場合のみそれを先に検出し、なければ `Sav-4B v2` -> `Sav-4B` v1 -> `Sav-2B` の順に heavy model を自動検出します（既定の shipping artifact は引き続き `Sav-4B v2` です）。
 - **`llama-server` slot 制御**: `scripts/serve_gguf.sh` と `scripts/serve_cascade.sh` は `SLOTS` 環境変数（既定 `1`）を `llama-server` の `-np` に渡します。Vulkan `llama-server` では `-np 1` が multi-slot batching overhead を排除し、短文プロンプトのレイテンシを 141.8 ms -> 91.1 ms（-36%）に短縮しました。両スクリプトは `TTA_GATE_CONFIDENCE` を `[0.0, 1.0]`、`SLOTS` を `1` 以上で検証します。
-- **4-bit NF4 PyTorch backend**: `--backend torch --load-in-4bit` は bitsandbytes の 4-bit NF4 + double quantization + BF16 compute で HF checkpoint を読み込み、`device_map` で GPU に配置します。`Sav-4B v2` は 8 GB GPU で約 4.1 GB VRAM に収まり、`/health` は `load_in_4bit: true` を報告します。
+- **クロス環境ポータビリティと runtime auto-tuning**: `sav-env`（`sav/runtime.py`）は Linux（NVIDIA CUDA / AMD ROCm / Intel SYCL / Vulkan / CPU）、macOS Apple Silicon（Metal / MPS）、Windows（CUDA / ROCm / SYCL / Vulkan / CPU）のハードウェアと backend を自動検出し、VRAM-safe な `llama-server` 推奨 flag（`-fa auto`、GPU では `-ngl 99`、CPU では `-ngl 0` + `-t`、`-b 2048`、VRAM に応じた `-ub 1024` / `512`、`-np 1`）を表示します。NVIDIA GPU が存在するのに `llama-server` が Vulkan backend で動作している場合は CUDA build への切り替えを警告します。`./scripts/setup_llama_server.sh` は `sav-env` の検出結果に合わせて公式 `ggml-org/llama.cpp` release binary（CUDA では bundled `cudart`、macOS arm64 では Metal、それ以外は ROCm / SYCL / Vulkan / CPU build）を `sudo` や `nvcc` なしで `var/bin/llama-server` に導入し、SONAME symlink を保持したまま `--version` / `--list-devices` の動作を検証します。
+- **serving script の binary 解決と auto-tune**: `scripts/serve_gguf.sh` と `scripts/serve_cascade.sh` は `LLAMA_SERVER_BIN` -> `var/bin/llama-server` -> PATH の順に binary を解決し、binary と同じディレクトリの bundled library を `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` に追加します。`FLASH_ATTN` の既定値は `auto` で、未指定の `NGL` / `UBATCH_SIZE` / `BATCH_SIZE` を `sav-env` の検出結果で auto-tune します。`serve_cascade.sh` はさらに VRAM を考慮した heavy GGUF の自動選択（`--pick-gguf`。4〜6 GB GPU や占有された 8 GB GPU での OOM を回避）と `SAV_PROFILE=accurate|balanced|fast` preset を提供します（`balanced`: `CASCADE_THRESHOLD=0.92`、`CASCADE_MAX_FAST_TOKENS=384`、`TWICE_MAX_TOKENS=6000`。`fast`: `0.85` / `384` / `1536`。明示した環境変数が常に優先）。
+- **`--backend openai`**: vLLM、SGLang、`llama-server`、MLX-LM、TGI など OpenAI 互換 `/v1/completions` を公開する任意のサーバー向けの汎用 client です（`--openai-url`、`--openai-api-key` / `SAV_OPENAI_API_KEY`、`--openai-text-prompt`）。vLLM / SGLang 方式の `top_logprobs` dict と、モダンな OpenAI / `llama-server` 方式の `logprobs.content` の両方の logprob 形式をサポートし、`llama-server` `/v1/completions` との live 比較で `4.37e-07` の確率差を確認しています。`api.openai.com`（および `*.openai.com`）宛は stock OpenAI の `logprobs` 上限 5 に合わせて自動的に `logprobs=5` に制限し、候補が top-5 の外に落ちた場合は partial top-logprobs floor 近似（存在する最小候補 logit - 10）で確率を補完します。`OpenAIDecisionEngine(..., max_logprobs=...)` で明示的上限を指定した場合はその値が常に優先されます。
+- **PyTorch cross-platform auto-device と batched multi-question 推論**: `--device auto` は CUDA/ROCm -> Apple Silicon MPS -> CPU の順で device を選択し、`--dtype auto` は CUDA sm_80+ / ROCm で `bfloat16`、旧 CUDA / MPS で `float16`、CPU で `float32` を選択して SDPA を自動適用します。複数質問の request（`tta_rotations=0`、causal）は 1 回の padded GPU forward にまとめられ、4 質問で NVIDIA L4 上に **1.70x**（`324.3 ms -> 191.0 ms`）、RTX 3070 上に **1.27x**（`209.1 ms -> 164.3 ms`）の高速化を測定しました。`DecisionLayout.compile_request` は `repeat_mode="auto"` が `twice_max_tokens` を超える場合に redundant な 2 回目の `state` tokenization を lazy に skip します。
+- **4-bit NF4 PyTorch backend**: `--backend torch --load-in-4bit` は bitsandbytes の 4-bit NF4 + double quantization で HF checkpoint を読み込み、compute dtype は `--dtype` の指定があればそれに、未指定の場合は auto dtype policy（CUDA sm_80+ / ROCm では BF16、旧 CUDA / MPS では FP16）に従い、`device_map` で GPU に配置します。`Sav-4B v2` は 8 GB GPU で約 4.1 GB VRAM に収まり、`/health` は `load_in_4bit: true` を報告します。
 - **Sealed-Proxy OOD 選抜**: `Sav-4B v2` は公開 benchmark ではなく frozen 420-item Sealed-Proxy v1 で hyperparameter と component WiSE-FT weights を選抜し、public-minus-sealed gap を公開します。
 - **選択的 WiSE-FT と QLoRA**: `scripts/wise_ft_merge.py` は layer band（`--alpha-early/mid/late`）と component（`--alpha-ssm/attn/mlp`）ごとの WiSE-FT、PEFT LoRA adapter の CPU merge（`--lora-adapter`）をサポートします。`train/colab_distill_and_train.py` は 4-bit NF4 QLoRA（`--qlora-4bit`）をサポートします。
 - **Python SDK + CLI guard**: 軽量同期クライアント `SavClient`（`decide` / `noul` / `choice` / `score` / `is_malicious` / `is_safe_command` / `health`）と、終了コードで判定を返す `sav-check` CLI を同梱しています。
@@ -91,7 +95,17 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,torch,train]"
 ```
 
-GGUF 実行には `llama-server` が必要です。GGUF 変換には `var/llama_cpp_converter` に `convert_hf_to_gguf.py` と `gguf-py/` を含む llama.cpp checkout を配置します。
+GGUF 実行には `llama-server` が必要です。`./scripts/setup_llama_server.sh` は実行環境を自動判定して公式 `ggml-org/llama.cpp` release binary（Linux は NVIDIA CUDA / AMD ROCm / Intel SYCL / Vulkan / CPU、macOS arm64 は Metal、Windows は CUDA / ROCm / SYCL / Vulkan / CPU。CUDA では bundled `cudart` を同梱）をダウンロードして `var/bin/llama-server` に展開し、`sudo` や `nvcc` なしで `--version` / `--list-devices` の動作を検証します。SONAME symlink を保持して bundled library ごと配置するため、展開後の `llama-server` はそのまま動作します。
+
+```bash
+./scripts/setup_llama_server.sh   # 実行環境に合う llama-server を var/bin に導入
+.venv/bin/sav-env                 # hardware / backend 検出結果と推奨 flag を表示
+.venv/bin/sav-env --llama-args    # VRAM-safe な推奨 flag のみを表示
+```
+
+`sav-env` は GPU では `-ngl 99`、CPU では `-ngl 0` + `-t` を推奨し、空き VRAM が model size + runtime overhead に満たない場合は `-ub 512` に下げて OOM を回避します。
+
+GGUF 変換には `var/llama_cpp_converter` に `convert_hf_to_gguf.py` と `gguf-py/` を含む llama.cpp checkout を配置します。
 
 ### 2. 既定の v2 GGUF サーバーを起動する
 
@@ -108,6 +122,8 @@ GGUF 実行には `llama-server` が必要です。GGUF 変換には `var/llama_
   var/gguf_v2/sav-0.8b-v2-q8_0.gguf \
   var/models/sav-0.8b-v2-wise/merged
 ```
+
+スクリプトは `LLAMA_SERVER_BIN` -> `var/bin/llama-server` -> PATH の順に `llama-server` binary を解決し、binary と同じディレクトリを `LD_LIBRARY_PATH`（macOS では `DYLD_LIBRARY_PATH`）に追加して bundled library を解決します。`FLASH_ATTN` の既定値は `auto`、`BATCH_SIZE` の既定値は `2048` で、未指定の `NGL` / `UBATCH_SIZE` は `sav-env` の hardware 検出結果から GPU なら `-ngl 99` と VRAM に応じた `-ub 1024` / `512`、CPU なら `-ngl 0` + `-t` を自動選択します。これらの `.sh` serving script は Linux / macOS / WSL / Git Bash を対象にしています（Windows では Git Bash または WSL で実行してください）。Windows 向けには `var/bin/llama-server.exe` と `PATH` 上の `llama-server.exe`、`.venv/Scripts/sav-env.exe` と `.venv/Scripts/sav-serve.exe` も自動検出します。
 
 個別に起動する場合:
 
@@ -136,7 +152,22 @@ PyTorch バックエンドで直接起動する場合:
   --host 127.0.0.1 --port 8000
 ```
 
-`Sav-4B v2` を 8 GB GPU で約 4.1 GB VRAM に収める場合は `--load-in-4bit` を指定します（`--backend torch` と non-CPU の `--device` が必須）。この backend は bitsandbytes の 4-bit NF4 + double quantization + BF16 compute で checkpoint を読み込み、`/health` は `load_in_4bit: true` を報告します。PyTorch CUDA 推論では、CUDA-only の `flash-linear-attention`（`fla-core`）Triton kernel による高速化をオプションで利用できます。`fla-core` は CUDA-only のため、既定の CPU / test `.venv` には含まれません。
+`Sav-4B v2` を 8 GB GPU で約 4.1 GB VRAM に収める場合は `--load-in-4bit` を指定します（`--backend torch` と non-CPU の `--device` が必須）。この backend は bitsandbytes の 4-bit NF4 + double quantization で checkpoint を読み込み、compute dtype は `--dtype` があればそれに、未指定なら GPU に応じて FP16 / BF16（CUDA sm_80+ / ROCm は BF16、旧 CUDA / MPS は FP16）を選択します。`/health` は `load_in_4bit: true` を報告します。PyTorch CUDA 推論では、CUDA-only の `flash-linear-attention`（`fla-core`）Triton kernel による高速化をオプションで利用できます。`fla-core` は CUDA-only のため、既定の CPU / test `.venv` には含まれません。
+
+`--device auto` と `--dtype auto` は CUDA/ROCm -> Apple Silicon MPS -> CPU の順で device を選択し、CUDA sm_80+ / ROCm では `bfloat16`、旧 CUDA / MPS では `float16`、CPU では `float32` を選択します。
+
+OpenAI 互換 `/v1/completions` を公開するサーバー（vLLM、SGLang、`llama-server`、MLX-LM、TGI など）に接続する場合は `--backend openai` を使用します。
+
+```bash
+.venv/bin/sav-serve \
+  --backend openai \
+  --openai-url http://127.0.0.1:8081/v1 \
+  --model sav-4b-v2-q8_0 \
+  --tokenizer var/models/sav-4b-v2/merged \
+  --host 127.0.0.1 --port 8000
+```
+
+API key が必要なサーバーでは `--openai-api-key`（または環境変数 `SAV_OPENAI_API_KEY`）を指定します。token id を prompt として受け付けないサーバーでは `--openai-text-prompt` で decoded text を送信します。OpenAI 互換サーバー専用の場合は `pip install -e ".[openai]"` で `transformers` / `sentencepiece` のみを入れられ、torch は不要です。
 
 ### 3. Cascade Router（System-1 -> System-2）を起動する
 
@@ -149,6 +180,10 @@ PyTorch バックエンドで直接起動する場合:
 fast model が返す top-label 確率が `CASCADE_THRESHOLD`（既定 0.80）を下回る質問だけが heavy model にエスカレーションされ、レスポンスの `usage.escalated_questions` に記録されます。リクエストごとの `escalation_threshold` フィールドで上書きでき、`FAST_GGUF_PATH` / `FAST_TOKENIZER_DIR` / `HEAVY_GGUF_PATH` / `HEAVY_TOKENIZER_DIR` / `FAST_LLAMA_PORT` / `HEAVY_LLAMA_PORT` / `API_PORT` / `CASCADE_THRESHOLD` 環境変数で構成を変更できます。明示した `HEAVY_GGUF_PATH` と `HEAVY_TOKENIZER_DIR` は自動検出より優先されます。cascade では fast model の `CTX_SIZE` が 8192 token、heavy model の `HEAVY_CTX_SIZE` が 16384 token、`TWICE_MAX_TOKENS` が 6000、`TTA_ROTATIONS` が 0 を既定値とし、`TTA_GATE_CONFIDENCE` は任意設定です。これらは `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に対応し、`eval/jevbench_eval.py` と `eval/sealed_proxy.py` の同名 CLI option でも指定できます。
 
 さらに `CASCADE_MAX_FAST_TOKENS` 環境変数（`sav-serve` の `--cascade-max-fast-tokens`）で直接 length bypass を設定できます。推定または compile 済みの prompt 長がこの上限を超える質問は fast `0.8B` engine を完全に bypass し、heavy `4B` engine に直接ルーティングされます（`fast_latency_ms=0.0`）。この設定は `/health` の `cascade_max_fast_tokens` で確認でき、`sav-serve` CLI は `--backend cascade` 以外で `--cascade-max-fast-tokens` を指定すると error になります。fast / heavy 両 `llama-server` の並列 slot 数は `SLOTS`（既定 `1`、`-np` に渡す）です。スクリプトは `SLOTS` を `1` 以上、`CASCADE_MAX_FAST_TOKENS` を `1` 以上、`TTA_GATE_CONFIDENCE` を `[0.0, 1.0]` で検証します。
+
+heavy GGUF は `sav-env --pick-gguf` で空き VRAM に合わせて自動選択されます。fast model 分の file size と runtime overhead を reserved として差し引いて評価するため、4〜6 GB GPU や他プロセスに占有された 8 GB GPU でも OOM せずに起動します。`SAV_PROFILE=balanced` は `CASCADE_THRESHOLD=0.92`・`CASCADE_MAX_FAST_TOKENS=384`・`TWICE_MAX_TOKENS=6000` を、`SAV_PROFILE=fast` は `0.85`・`384`・`1536` を一括で設定します（明示した環境変数が常に優先）。`NGL` / `UBATCH_SIZE` / `BATCH_SIZE` / `FLASH_ATTN` は `serve_gguf.sh` と同じ auto-tune を fast / heavy 両 `llama-server` に適用します。
+
+運用調整用の環境変数: `THREADS`（`llama-server` の `-t` を明示指定。未指定の場合は `sav-env` 検出結果、CPU-only ホストでは半コア数）、`READY_TIMEOUT_S`（`llama-server` 起動待ちの timeout 秒数、既定 `30`）、`HEAVY_VRAM_RESERVE_MB`（heavy GGUF 自動選択時に VRAM から差し引く予約量、既定は fast model file size + 1900 MiB）。Windows では SYCL build の `llama-server` も `./scripts/setup_llama_server.sh` で導入できます。
 
 ### 4. `/v1/systemone` を呼び出す
 
@@ -396,6 +431,26 @@ NF4 + FLA backend は JevBench P50 で約 1.8 倍 / P95 で約 1.6 倍 Vulkan GG
 | `v2 + v3` 選択的 Attn+SSM soup（GGUF Q8_0） | 86.64%（calibrated ECE 0.0173） | 75.95%（Int 62.39、ECE 0.0663、`folio_logic` 76.67%） | 82.68% (191/231、Hard 63.96%、Gap +6.73 pp) | — |
 
 両 candidate とも `bbh_temporal_logic` のような対象 family では改善したものの、frozen Sealed-Proxy v1 gate の全体 accuracy では `Sav-4B v2 Q8_0`（Sealed-Proxy 76.67% / `-np 1` 再測定 76.19%、JevBench-231 83.98%）を上回りませんでした。したがって `Sav-4B v2` が引き続き既定の shipping System-2 model です。`sav-4b-v3` は `scripts/serve_cascade.sh` が artifact の存在を検出した場合に限り、`Sav-4B v2` より先の候補として起動できます。
+
+### 8. クロス環境速度ベンチマーク（vs `Jev 1.13.0` reference）
+
+JevBench 公式が公開する `Jev 1.13.0` production API の reference 値（network 込み）は P50 **652 ms**（Hard P50 672 ms）、P95 **722 ms**（Hard P95 830 ms）です。この公式値は公開 evaluation set に対する internet RTT を含む一方、以下の Sav の値はすべて公開 JevBench-231 をローカル（loopback）で測定したものである点に注意してください。end-to-end latency は `llama-server` の KV cache 命中状態と backend の種類に左右されるため、上記の各表とは別環境の実測値としてそのまま記載します。
+
+#### Fresh Ubuntu + NVIDIA L4（24 GB、無競合）
+
+`./scripts/setup_llama_server.sh` で導入した CUDA 13.5 build の `llama-server`（`-fa auto -ngl 99 -c 16384 -b 2048 -ub 1024 -np 1`）で測定しました。
+
+| 構成 | Overall Acc | Easy / Original / Hard | ECE | P50 | P95 | Hard P50 | Hard P95 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `Sav-4B v2 Q8_0`（`twice=1536`、fast long-prompt budget） | 83.12% (192/231) | 100.0% / 100.0% / 64.86% | 0.0530 | 180.1 ms（Jev 比 3.6x 高速） | **688.7 ms**（Jev 722 ms を下回る） | 395.0 ms | 857.7 ms |
+| `Sav-4B v2 Q8_0`（`twice=6000`、max accuracy） | 83.55% (193/231) | 100.0% / 100.0% / 65.77% | 0.0583 | **148.4 ms**（Jev 比 4.4x 高速） | 1,303.4 ms | 400.5 ms | — |
+| `Sav-4B v2` PyTorch BF16 + FLA（`--backend torch --device auto --dtype auto`、`twice=3000`） | 82.68% (191/231) | — | 0.0554 | **101.7 ms**（Jev 比 6.4x 高速） | 1,292.4 ms | 292.8 ms | — |
+
+`twice=1536` 構成は Jev 1.13.0 の公式値に対して P50 で 3.6 倍、P95 でも 688.7 ms と 722 ms を下回ります。`twice=6000` 構成の追加測定は、Frozen Sealed-Proxy v1 75.95%（P50 199.4 ms）、Safety-JA 98.33%（P50 167.7 ms）でした。PyTorch BF16 + FLA 構成では 4 質問を 1 回の padded GPU forward にまとめる batched 推論で **1.70x**（`324.3 ms -> 191.0 ms`）を測定しています。
+
+#### Vulkan RTX 3070 での `-fa auto -ub 1024 -b 2048` の効果
+
+Vulkan `llama-server` で flash attention と batch flag を `-fa auto -ub 1024 -b 2048` に揃えると、長文プロンプトの最大レイテンシが半減しました（20-item probe、`twice=1024` で `2,197.7 ms -> 1,053.5 ms`）。Frozen Sealed-Proxy v1 の P95 も `twice=1536` で `1,764.7 ms -> 898.8 ms` に短縮されています。
 
 ## 再現コマンド
 

@@ -15,6 +15,17 @@ if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
   fi
 fi
 
+# ---- sav.runtime auto-detection helper (sav-env console script) ----
+SAV_ENV="$ROOT_DIR/.venv/bin/sav-env"
+if [[ ! -x "$SAV_ENV" && -x "$ROOT_DIR/.venv/Scripts/sav-env.exe" ]]; then
+  SAV_ENV="$ROOT_DIR/.venv/Scripts/sav-env.exe"
+fi
+if [[ ! -x "$SAV_ENV" ]] && command -v sav-env >/dev/null 2>&1; then
+  SAV_ENV="$(command -v sav-env)"
+elif [[ ! -x "$SAV_ENV" ]]; then
+  SAV_ENV=""
+fi
+
 # ---- Heavy model (System-2): Sav-4B v3 preferred, v2/v1/Sav-2B fallback ----
 # Sav-4B Q8_0 is the most accurate local heavy artifact. Q5_K_M is next in the
 # default order because it keeps 81.82% JevBench accuracy in a 3.0 GB artifact.
@@ -41,14 +52,30 @@ if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
     "$ROOT_DIR/var/gguf_2b/sav-2b-q5_k_m.gguf"
     "$ROOT_DIR/var/gguf_2b/sav-2b-q4_k_m.gguf"
   )
+  existing_heavy_candidates=()
   for candidate in "${heavy_candidates[@]}"; do
     if [[ -f "$candidate" ]]; then
-      HEAVY_GGUF_PATH="$candidate"
-      break
+      existing_heavy_candidates+=("$candidate")
     fi
   done
+  # Reserve VRAM for the fast model file plus KV caches and CUDA/Vulkan
+  # runtime overhead so the heavy pick never OOMs a busy or small GPU.
+  fast_model_mb=0
+  if [[ -f "$FAST_GGUF_PATH" ]]; then
+    fast_model_mb=$(( $(wc -c < "$FAST_GGUF_PATH" | tr -d '[:space:]') / 1048576 ))
+  fi
+  HEAVY_VRAM_RESERVE_MB="${HEAVY_VRAM_RESERVE_MB:-$(( fast_model_mb + 1900 ))}"
+  HEAVY_GGUF_PATH=""
+  if [[ "${#existing_heavy_candidates[@]}" -gt 0 && -n "$SAV_ENV" ]]; then
+    HEAVY_GGUF_PATH="$("$SAV_ENV" --pick-gguf "${existing_heavy_candidates[@]}" --reserved-mb "$HEAVY_VRAM_RESERVE_MB" 2>/dev/null || true)"
+  fi
   if [[ -z "${HEAVY_GGUF_PATH:-}" ]]; then
-    HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
+    # Fallback: first existing candidate (sav-env unavailable or probe failed).
+    if [[ "${#existing_heavy_candidates[@]}" -gt 0 ]]; then
+      HEAVY_GGUF_PATH="${existing_heavy_candidates[0]}"
+    else
+      HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
+    fi
   fi
 fi
 
@@ -87,16 +114,48 @@ fi
 FAST_LLAMA_PORT="${FAST_LLAMA_PORT:-8081}"
 HEAVY_LLAMA_PORT="${HEAVY_LLAMA_PORT:-8082}"
 API_PORT="${API_PORT:-8000}"
-CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-0.80}"
-NGL="${NGL:-99}"
+NGL="${NGL:-}"
 CTX_SIZE="${CTX_SIZE:-8192}"
 HEAVY_CTX_SIZE="${HEAVY_CTX_SIZE:-16384}"
-TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-6000}"
+TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-}"
 TTA_ROTATIONS="${TTA_ROTATIONS:-0}"
 TTA_GATE_CONFIDENCE="${TTA_GATE_CONFIDENCE:-}"
 CASCADE_MAX_FAST_TOKENS="${CASCADE_MAX_FAST_TOKENS:-}"
+CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-}"
 SLOTS="${SLOTS:-1}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-30}"
+THREADS="${THREADS:-}"
+BATCH_SIZE="${BATCH_SIZE:-}"
+UBATCH_SIZE="${UBATCH_SIZE:-}"
+FLASH_ATTN="${FLASH_ATTN:-auto}"
+
+# --- sav-profile begin
+# ---- SAV_PROFILE: accurate | balanced | fast (explicit env vars always win) ----
+# Guards test the VALUE (-z "$VAR"), not set-ness: the defaults above define
+# these as empty strings, so ${VAR+x} would never trigger and the profile
+# would silently do nothing.
+if [[ -n "${SAV_PROFILE:-}" ]]; then
+  case "$SAV_PROFILE" in
+    accurate) ;;
+    balanced)
+      if [[ -z "${CASCADE_THRESHOLD:-}" ]]; then CASCADE_THRESHOLD="0.92"; fi
+      if [[ -z "${CASCADE_MAX_FAST_TOKENS:-}" ]]; then CASCADE_MAX_FAST_TOKENS="384"; fi
+      if [[ -z "${TWICE_MAX_TOKENS:-}" ]]; then TWICE_MAX_TOKENS="6000"; fi
+      ;;
+    fast)
+      if [[ -z "${CASCADE_THRESHOLD:-}" ]]; then CASCADE_THRESHOLD="0.85"; fi
+      if [[ -z "${CASCADE_MAX_FAST_TOKENS:-}" ]]; then CASCADE_MAX_FAST_TOKENS="384"; fi
+      if [[ -z "${TWICE_MAX_TOKENS:-}" ]]; then TWICE_MAX_TOKENS="1536"; fi
+      ;;
+    *)
+      echo "SAV_PROFILE must be one of: accurate, balanced, fast (got: $SAV_PROFILE)" >&2
+      exit 1
+      ;;
+  esac
+fi
+CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-0.80}"
+TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-6000}"
+# --- sav-profile end
 
 if [[ ! -f "$FAST_GGUF_PATH" ]]; then
   echo "Fast GGUF file not found: $FAST_GGUF_PATH" >&2
@@ -148,6 +207,119 @@ if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [[ "$SLOTS" -lt 1 ]]; then
   exit 1
 fi
 
+# ---- llama-server binary resolution (LLAMA_SERVER_BIN > var/bin > PATH) ----
+if [[ -n "${LLAMA_SERVER_BIN:-}" ]]; then
+  LLAMA_BIN="$LLAMA_SERVER_BIN"
+elif [[ -x "$ROOT_DIR/var/bin/llama-server" ]]; then
+  LLAMA_BIN="$ROOT_DIR/var/bin/llama-server"
+elif [[ -x "$ROOT_DIR/var/bin/llama-server.exe" ]]; then
+  LLAMA_BIN="$ROOT_DIR/var/bin/llama-server.exe"
+elif command -v llama-server >/dev/null 2>&1; then
+  LLAMA_BIN="$(command -v llama-server)"
+elif command -v llama-server.exe >/dev/null 2>&1; then
+  LLAMA_BIN="$(command -v llama-server.exe)"
+else
+  echo "llama-server not found: set LLAMA_SERVER_BIN, run ./scripts/setup_llama_server.sh, or add it to PATH" >&2
+  exit 1
+fi
+export LLAMA_SERVER_BIN="$LLAMA_BIN"
+LLAMA_BIN_DIR="$(cd "$(dirname "$LLAMA_BIN")" && pwd)"
+case "$(uname -s)" in
+  Darwin)
+    export DYLD_LIBRARY_PATH="$LLAMA_BIN_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" ;;
+  *)
+    export LD_LIBRARY_PATH="$LLAMA_BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+esac
+
+# ---- sav.runtime auto-detection helpers ----
+flag_value() {
+  # flag_value <flag> "<flags...>" prints the value that follows <flag>
+  local want="$1" args="$2" prev=""
+  local token
+  for token in $args; do
+    if [[ "$prev" == "$want" ]]; then
+      printf '%s' "$token"
+      return 0
+    fi
+    prev="$token"
+  done
+  return 1
+}
+
+have_gpu() {
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v rocm-smi >/dev/null 2>&1 || command -v amd-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+file_size_mb() {
+  local bytes
+  bytes="$(wc -c < "$1" | tr -d '[:space:]')"
+  echo $(( bytes / 1048576 ))
+}
+
+# --- threads-extract begin
+resolve_threads() {
+  # THREADS: an explicit env value wins; otherwise extract -t from the
+  # sav-env --llama-args output (CPU-only hosts get -t <half the cores>).
+  if [[ -z "${THREADS:-}" ]]; then
+    THREADS="$(flag_value -t "${DETECTED_ARGS:-}" || true)"
+  fi
+  if [[ -n "${THREADS:-}" ]] && { ! [[ "$THREADS" =~ ^[0-9]+$ ]] || [[ "$THREADS" -lt 1 ]]; }; then
+    echo "THREADS must be a positive integer, got: $THREADS" >&2
+    return 1
+  fi
+}
+# --- threads-extract end
+
+# ---- NGL / UBATCH_SIZE auto-detection via sav.runtime (fast+heavy combined drives VRAM) ----
+FAST_SIZE_MB="$(file_size_mb "$FAST_GGUF_PATH")"
+HEAVY_SIZE_MB="$(file_size_mb "$HEAVY_GGUF_PATH")"
+DETECT_MODEL_MB="$(( FAST_SIZE_MB + HEAVY_SIZE_MB ))"
+DETECTED_ARGS=""
+if [[ -z "$NGL" || -z "$UBATCH_SIZE" || -z "$THREADS" ]] && [[ -n "$SAV_ENV" ]]; then
+  DETECTED_ARGS="$("$SAV_ENV" --llama-args --model-size-mb "$DETECT_MODEL_MB" --slots "$SLOTS" --ctx-size "$HEAVY_CTX_SIZE" 2>/dev/null || true)"
+fi
+if [[ -z "$NGL" ]]; then
+  NGL="$(flag_value -ngl "$DETECTED_ARGS" || true)"
+  if [[ -z "$NGL" ]]; then
+    if have_gpu; then NGL="99"; else NGL="0"; fi
+  fi
+fi
+if [[ -z "$UBATCH_SIZE" ]]; then
+  UBATCH_SIZE="$(flag_value -ub "$DETECTED_ARGS" || true)"
+  if [[ -z "$UBATCH_SIZE" ]]; then
+    # Safe default: 1024 for CUDA/Metal/ROCm-class GPUs, 512 otherwise.
+    if have_gpu; then UBATCH_SIZE="1024"; else UBATCH_SIZE="512"; fi
+  fi
+fi
+resolve_threads
+BATCH_SIZE="${BATCH_SIZE:-2048}"
+
+if ! [[ "$NGL" =~ ^[0-9]+$ ]]; then
+  echo "NGL must be a non-negative integer, got: $NGL" >&2
+  exit 1
+fi
+if ! [[ "$UBATCH_SIZE" =~ ^[0-9]+$ ]] || [[ "$UBATCH_SIZE" -lt 1 ]]; then
+  echo "UBATCH_SIZE must be a positive integer, got: $UBATCH_SIZE" >&2
+  exit 1
+fi
+if ! [[ "$BATCH_SIZE" =~ ^[0-9]+$ ]] || [[ "$BATCH_SIZE" -lt 1 ]]; then
+  echo "BATCH_SIZE must be a positive integer, got: $BATCH_SIZE" >&2
+  exit 1
+fi
+if ! [[ "$FLASH_ATTN" =~ ^(on|off|auto)$ ]]; then
+  echo "FLASH_ATTN must be on, off, or auto, got: $FLASH_ATTN" >&2
+  exit 1
+fi
+
 SERVE_PID=""
 FAST_LLAMA_PID=""
 HEAVY_LLAMA_PID=""
@@ -178,25 +350,36 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap cleanup EXIT
 
-llama-server \
+LLAMA_THREAD_ARGS=()
+if [[ -n "$THREADS" ]]; then
+  LLAMA_THREAD_ARGS=(-t "$THREADS")
+fi
+
+"$LLAMA_BIN" \
   -m "$FAST_GGUF_PATH" \
   --host 127.0.0.1 \
   --port "$FAST_LLAMA_PORT" \
   -ngl "$NGL" \
   -c "$CTX_SIZE" \
   -np "$SLOTS" \
-  -fa on \
+  -fa "$FLASH_ATTN" \
+  -b "$BATCH_SIZE" \
+  -ub "$UBATCH_SIZE" \
+  "${LLAMA_THREAD_ARGS[@]}" \
   --log-disable &
 FAST_LLAMA_PID=$!
 
-llama-server \
+"$LLAMA_BIN" \
   -m "$HEAVY_GGUF_PATH" \
   --host 127.0.0.1 \
   --port "$HEAVY_LLAMA_PORT" \
   -ngl "$NGL" \
   -c "$HEAVY_CTX_SIZE" \
   -np "$SLOTS" \
-  -fa on \
+  -fa "$FLASH_ATTN" \
+  -b "$BATCH_SIZE" \
+  -ub "$UBATCH_SIZE" \
+  "${LLAMA_THREAD_ARGS[@]}" \
   --log-disable &
 HEAVY_LLAMA_PID=$!
 
@@ -243,7 +426,15 @@ fi
 if [[ -n "$CASCADE_MAX_FAST_TOKENS" ]]; then
   SAV_SERVE_ARGS+=(--cascade-max-fast-tokens "$CASCADE_MAX_FAST_TOKENS")
 fi
-"$ROOT_DIR/.venv/bin/sav-serve" "${SAV_SERVE_ARGS[@]}" &
+SAV_SERVE="$ROOT_DIR/.venv/bin/sav-serve"
+if [[ ! -x "$SAV_SERVE" && -x "$ROOT_DIR/.venv/Scripts/sav-serve.exe" ]]; then
+  SAV_SERVE="$ROOT_DIR/.venv/Scripts/sav-serve.exe"
+fi
+if [[ ! -x "$SAV_SERVE" ]]; then
+  echo "sav-serve not found: expected $ROOT_DIR/.venv/bin/sav-serve or $ROOT_DIR/.venv/Scripts/sav-serve.exe" >&2
+  exit 1
+fi
+"$SAV_SERVE" "${SAV_SERVE_ARGS[@]}" &
 SERVE_PID=$!
 
 SERVE_STATUS=0
