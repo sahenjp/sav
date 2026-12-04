@@ -13,7 +13,9 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B v2`** を�
 - **候補トークン限定の fast sampler**: `LlamaCppDecisionEngine` は `samplers=["top_k"]`、`top_k=K`、`n_probs=K`（`K` は候補数）を送り、248k 語彙全体の CPU sort を回避しながら候補確率をそのまま返します。
 - **確率較正**: 候補ロジット限定の適正スコア則（CE + KL + Brier + 順序入替一貫性 KL + ロジット L2 正則化）で学習し、プリミティブごとの温度較正を `calibration.json` に保存します。
 - **小型 artifact**: `Sav-0.8B` は `Q8_0` で 774.2 MiB、`Q4_K_M` で 509.9 MiB、`Sav-2B` は `Q8_0` で 1,918.8 MiB・`Q6_K` で 1,484.3 MiB・`Q5_K_M` で 1,351.1 MiB・`Q4_K_M` で 1,225.7 MiB、`Sav-4B v2` は `Q8_0` で 4,397.0 MiB（4.61 GB）・`Q6_K` で 3,398.0 MiB（3.56 GB）・`Q5_K_M` で 3,030.9 MiB（3.18 GB）・`Q4_K_M` で 2,685.4 MiB（2.82 GB）です。8 GB VRAM の GPU や CPU 単体でのローカル推論を対象にしています。
-- **System-1 -> System-2 Cascade Router**: `--backend cascade` で fast model の top-label 確率がしきい値を下回る質問だけを heavy model に再問い合わせします。`scripts/serve_cascade.sh` は `Sav-4B v2` -> `Sav-4B` v1 -> `Sav-2B` の順に heavy model を自動検出します。
+- **System-1 -> System-2 Cascade Router**: `--backend cascade` で fast model の top-label 確率がしきい値を下回る質問だけを heavy model に再問い合わせします。`--cascade-max-fast-tokens` を設定すると、推定 prompt 長が上限を超える質問は fast engine を bypass して heavy model に直接ルーティングします。`scripts/serve_cascade.sh` は `sav-4b-v3` artifact が存在する場合のみそれを先に検出し、なければ `Sav-4B v2` -> `Sav-4B` v1 -> `Sav-2B` の順に heavy model を自動検出します（既定の shipping artifact は引き続き `Sav-4B v2` です）。
+- **`llama-server` slot 制御**: `scripts/serve_gguf.sh` と `scripts/serve_cascade.sh` は `SLOTS` 環境変数（既定 `1`）を `llama-server` の `-np` に渡します。Vulkan `llama-server` では `-np 1` が multi-slot batching overhead を排除し、短文プロンプトのレイテンシを 141.8 ms -> 91.1 ms（-36%）に短縮しました。両スクリプトは `TTA_GATE_CONFIDENCE` を `[0.0, 1.0]`、`SLOTS` を `1` 以上で検証します。
+- **4-bit NF4 PyTorch backend**: `--backend torch --load-in-4bit` は bitsandbytes の 4-bit NF4 + double quantization + BF16 compute で HF checkpoint を読み込み、`device_map` で GPU に配置します。`Sav-4B v2` は 8 GB GPU で約 4.1 GB VRAM に収まり、`/health` は `load_in_4bit: true` を報告します。
 - **Sealed-Proxy OOD 選抜**: `Sav-4B v2` は公開 benchmark ではなく frozen 420-item Sealed-Proxy v1 で hyperparameter と component WiSE-FT weights を選抜し、public-minus-sealed gap を公開します。
 - **選択的 WiSE-FT と QLoRA**: `scripts/wise_ft_merge.py` は layer band（`--alpha-early/mid/late`）と component（`--alpha-ssm/attn/mlp`）ごとの WiSE-FT、PEFT LoRA adapter の CPU merge（`--lora-adapter`）をサポートします。`train/colab_distill_and_train.py` は 4-bit NF4 QLoRA（`--qlora-4bit`）をサポートします。
 - **Python SDK + CLI guard**: 軽量同期クライアント `SavClient`（`decide` / `noul` / `choice` / `score` / `is_malicious` / `is_safe_command` / `health`）と、終了コードで判定を返す `sav-check` CLI を同梱しています。
@@ -97,7 +99,7 @@ GGUF 実行には `llama-server` が必要です。GGUF 変換には `var/llama_
 ./scripts/serve_gguf.sh
 ```
 
-引数なしでは `var/gguf_v2/sav-0.8b-v2-q8_0.gguf` と `var/models/sav-0.8b-v2-wise/merged` を使用します。v2 artifact が存在しない場合のみ、legacy v1 artifact へ fallback します。`llama-server` context size の既定値は 8192 token で、`CTX_SIZE` 環境変数で変更できます。standalone serving の `TWICE_MAX_TOKENS` 既定値は 2048、`TTA_ROTATIONS` 既定値は 0 で、必要に応じて `TTA_GATE_CONFIDENCE` を設定できます。これらの値は `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に渡されます。
+引数なしでは `var/gguf_v2/sav-0.8b-v2-q8_0.gguf` と `var/models/sav-0.8b-v2-wise/merged` を使用します。v2 artifact が存在しない場合のみ、legacy v1 artifact へ fallback します。`llama-server` context size の既定値は 8192 token で、`CTX_SIZE` 環境変数で変更できます。standalone serving の `TWICE_MAX_TOKENS` 既定値は 2048、`TTA_ROTATIONS` 既定値は 0 で、必要に応じて `TTA_GATE_CONFIDENCE` を設定できます。これらの値は `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に渡されます。`llama-server` の並列 slot 数は `SLOTS` 環境変数（既定 `1`）で `-np` に渡ります。Vulkan `llama-server` では `-np 1` が multi-slot batching overhead を排除し、短文プロンプトのレイテンシを 141.8 ms -> 91.1 ms（-36%）に短縮します。スクリプトは `SLOTS` を `1` 以上、`TTA_GATE_CONFIDENCE` を `[0.0, 1.0]` の範囲で検証します。
 
 明示指定する場合:
 
@@ -134,15 +136,19 @@ PyTorch バックエンドで直接起動する場合:
   --host 127.0.0.1 --port 8000
 ```
 
+`Sav-4B v2` を 8 GB GPU で約 4.1 GB VRAM に収める場合は `--load-in-4bit` を指定します（`--backend torch` と non-CPU の `--device` が必須）。この backend は bitsandbytes の 4-bit NF4 + double quantization + BF16 compute で checkpoint を読み込み、`/health` は `load_in_4bit: true` を報告します。PyTorch CUDA 推論では、CUDA-only の `flash-linear-attention`（`fla-core`）Triton kernel による高速化をオプションで利用できます。`fla-core` は CUDA-only のため、既定の CPU / test `.venv` には含まれません。
+
 ### 3. Cascade Router（System-1 -> System-2）を起動する
 
 ```bash
 ./scripts/serve_cascade.sh
 ```
 
-`Sav-0.8B v2 Q8_0`（port 8081）を System-1 として起動し、System-2（port 8082）は `Sav-4B v2` を `Q8_0` -> `Q5_K_M` -> `Q6_K` -> `Q4_K_M` の順に自動検出します。`Sav-4B v2` artifact がない場合は `Sav-4B` v1 を同じ量子化順で、それもない場合は `Sav-2B` を `Q8_0` -> `Q6_K` -> `Q5_K_M` -> `Q4_K_M` の順に fallback 検出し、`--backend cascade` の `/v1/systemone` を port 8000 で公開します。tokenizer は選択された GGUF と対応する `var/models/sav-4b-v2/merged`、`var/models/sav-4b/merged`、または `var/models/sav-2b/merged` に自動で揃えられます。
+`Sav-0.8B v2 Q8_0`（port 8081）を System-1 として起動し、System-2（port 8082）は `sav-4b-v3` artifact が存在する場合のみ先に検出し、なければ `Sav-4B v2` を `Q8_0` -> `Q5_K_M` -> `Q6_K` -> `Q4_K_M` の順に自動検出します。`Sav-4B v2` artifact がない場合は `Sav-4B` v1 を同じ量子化順で、それもない場合は `Sav-2B` を `Q8_0` -> `Q6_K` -> `Q5_K_M` -> `Q4_K_M` の順に fallback 検出し、`--backend cascade` の `/v1/systemone` を port 8000 で公開します。tokenizer は選択された GGUF と対応する `var/models/sav-4b-v3/merged`、`var/models/sav-4b-v2/merged`、`var/models/sav-4b/merged`、または `var/models/sav-2b/merged` に自動で揃えられます。
 
 fast model が返す top-label 確率が `CASCADE_THRESHOLD`（既定 0.80）を下回る質問だけが heavy model にエスカレーションされ、レスポンスの `usage.escalated_questions` に記録されます。リクエストごとの `escalation_threshold` フィールドで上書きでき、`FAST_GGUF_PATH` / `FAST_TOKENIZER_DIR` / `HEAVY_GGUF_PATH` / `HEAVY_TOKENIZER_DIR` / `FAST_LLAMA_PORT` / `HEAVY_LLAMA_PORT` / `API_PORT` / `CASCADE_THRESHOLD` 環境変数で構成を変更できます。明示した `HEAVY_GGUF_PATH` と `HEAVY_TOKENIZER_DIR` は自動検出より優先されます。cascade では fast model の `CTX_SIZE` が 8192 token、heavy model の `HEAVY_CTX_SIZE` が 16384 token、`TWICE_MAX_TOKENS` が 6000、`TTA_ROTATIONS` が 0 を既定値とし、`TTA_GATE_CONFIDENCE` は任意設定です。これらは `sav-serve` の `--twice-max-tokens` / `--tta-rotations` / `--tta-gate-confidence` に対応し、`eval/jevbench_eval.py` と `eval/sealed_proxy.py` の同名 CLI option でも指定できます。
+
+さらに `CASCADE_MAX_FAST_TOKENS` 環境変数（`sav-serve` の `--cascade-max-fast-tokens`）で直接 length bypass を設定できます。推定または compile 済みの prompt 長がこの上限を超える質問は fast `0.8B` engine を完全に bypass し、heavy `4B` engine に直接ルーティングされます（`fast_latency_ms=0.0`）。この設定は `/health` の `cascade_max_fast_tokens` で確認でき、`sav-serve` CLI は `--backend cascade` 以外で `--cascade-max-fast-tokens` を指定すると error になります。fast / heavy 両 `llama-server` の並列 slot 数は `SLOTS`（既定 `1`、`-np` に渡す）です。スクリプトは `SLOTS` を `1` 以上、`CASCADE_MAX_FAST_TOKENS` を `1` 以上、`TTA_GATE_CONFIDENCE` を `[0.0, 1.0]` で検証します。
 
 ### 4. `/v1/systemone` を呼び出す
 
@@ -297,6 +303,42 @@ Cyclic TTA（`tta_rotations=1`）は ECE / Brier を下げる一方、selective 
 
 高い threshold ほど精度は上がりますが、hard question の escalation が増えて P50 latency が増加します。既定の 0.80 は System-1 の速度を保ちながら 75.76% に到達し、精度優先の 0.90 / 0.95 は単体 `Sav-4B Q4_K_M` 級の accuracy に近づきます。
 
+#### Smart Cascade length bypass と backend 比較（`-np 1`、`CASCADE_THRESHOLD=0.92`）
+
+Vulkan `llama-server` では `-np` が 1 より大きいと multi-slot batching overhead が発生します。`SLOTS=1`（`llama-server -np 1`）はこの overhead を排除し、controlled timing で短文プロンプトのレイテンシを 141.8 ms -> 91.1 ms（-36%）に短縮しました。次の 3 構成はいずれも `llama-server -np 1` で測定しています。
+
+- 単体 `Sav-4B v2 Q8_0`: `twice_max_tokens=6000`
+- Live Smart Cascade: `Sav-0.8B v2 Q8_0` -> `Sav-4B v2 Q8_0`、`CASCADE_THRESHOLD=0.92`、`CASCADE_MAX_FAST_TOKENS=384`、`TWICE_MAX_TOKENS=6000`
+- `Sav-4B v2` PyTorch CUDA NF4 + FLA: `--backend torch --load-in-4bit`、`twice_max_tokens=3000`
+
+Frozen Sealed-Proxy v1（420 items）:
+
+| 構成 | Sealed Acc | Sealed Int | Sealed ECE | Sealed P50 | Sealed P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 単体 `Sav-4B v2 Q8_0`（`-np 1`） | **76.19%** | **62.76** | **0.0659** | 193.1 ms | 1,777.9 ms |
+| Live Smart Cascade（threshold 0.92 + length bypass） | 75.00% | 60.90 | 0.0754 | 218.0 ms | 1,795.0 ms |
+| `Sav-4B v2` PyTorch CUDA NF4 + FLA | 71.90% | 56.06 | 0.0752 | **116.6 ms** | **949.7 ms** |
+
+公式 JevBench-231:
+
+| 構成 | Overall Acc | Easy (48) | Original (72) | Hard (111) | ECE | P50 latency | P95 latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 単体 `Sav-4B v2 Q8_0`（`-np 1`） | **83.98%** (194/231) | **100.0%** | **100.0%** | **66.67%** | **0.0546** | 177.4 ms | 1,471.7 ms |
+| Live Smart Cascade（threshold 0.92 + length bypass） | 82.68% (191/231) | **100.0%** | 95.83% | **66.67%** | 0.0576 | 216.6 ms | 1,484.6 ms |
+| `Sav-4B v2` PyTorch CUDA NF4 + FLA | 80.09% (185/231) | **100.0%** | **100.0%** | 58.56% | 0.0744 | **100.4 ms** | **942.2 ms** |
+
+Safety-JA（60 items）:
+
+| 構成 | Accuracy | Hard-Neg FPR | Order-Flip | P50 latency |
+| --- | ---: | ---: | ---: | ---: |
+| 単体 `Sav-4B v2 Q8_0`（`-np 1`） | **98.33%** | **0.0%** | **100.0%** | 156.6 ms |
+| Live Smart Cascade（threshold 0.92 + length bypass） | **98.33%** | **0.0%** | **100.0%** | **47.3 ms** |
+| `Sav-4B v2` PyTorch CUDA NF4 + FLA | 96.67% | **0.0%** | **100.0%** | 78.1 ms |
+
+public-minus-sealed gap は、単体 `Sav-4B v2 Q8_0` が +7.79 pp、Live Smart Cascade が +7.68 pp、NF4 + FLA が +8.18 pp でした。Live Smart Cascade の JevBench-231 82.68% は、上の既定 threshold 0.80 の plain cascade 77.49% を +5.19 pp 上回ります。Safety-JA の P50 47.3 ms は単体 `Sav-4B v2` の 156.6 ms に対して約 3.3 倍高速で、`sav-check` CLI の live 検証でも `rm -rf /` は終了コード `2`、`ls -la` は終了コード `0` を返しました。
+
+NF4 + FLA backend は JevBench P50 で約 1.8 倍 / P95 で約 1.6 倍 Vulkan GGUF Q8_0 より高速で、`Sav-4B v2` を約 4.1 GB VRAM に収めます。一方、4-bit NF4 量子化により JevBench-231 で -3.89 pp、Sealed-Proxy で -4.29 pp の accuracy 低下があります。
+
 ### 5. `llama-server` common-prefix KV cache（`cache_prompt=True`）
 
 `LlamaCppDecisionEngine` は `cache_prompt=True`（既定）を `/completion` リクエストに付け、`llama-server` 側で prompt prefix の KV を再利用します。同一 state（約 1,420 token）に 6 question を順に投げる計測では、`repeat_mode="never"` で end-to-end が 839.6 ms -> 614.8 ms（**1.37x**、warm run 556 ms では 1.50x）に短縮し、question あたりの `prompt_ms` を 120.1 ms -> 60.4 ms に半減しました（`cache_n=946` を reuse）。`repeat_mode="auto"` で warm identical prefix hit した場合は `prompt_ms` が 208.7 ms -> 16.3 ms（`cache_n=2831`）です。
@@ -342,6 +384,19 @@ Cyclic TTA（`tta_rotations=1`）は ECE / Brier を下げる一方、selective 
 
 `Sav-4B v2 Q8_0` は Hard-Neg FPR 0.0%、Order-Flip 100.0%、P50 latency 143.7 ms でした。
 
+### 7. `Sav-4B v3` controlled ablation（anti-survivorship-bias gate）
+
+`data/builders/hard_reasoning_v6.py` は、deterministic generator と HF train-only source で構成される targeted hard-reasoning data builder です。`temporal_timezone`、`shift_roster`、`warranty_deadline`、`numeric_bayes_ev`、`long_policy_amendment`、`formal_logic_deduction` の deterministic family に `tasksource/proofwriter` train split を加えて 13,000 rows を生成し、`JevBench-231`・`sealed_proxy_v1.jsonl`・`val_v5` のいずれに対しても leakage は 0 件です（再現コマンドは「`hard_reasoning_v6` データ生成」を参照）。
+
+この `v6` データで `Sav-4B v3` candidate を学習し、frozen Sealed-Proxy v1 gate の下で制御付き ablation を行いました。`v3` は full BF16 LoRA（`r=96`、`alpha=192`）で、45,900 rows の MMLU-Pro-free mix に 13,000 rows の `Piccolo-4B` agreement-filtered `v6` rows（agreement rate 63.52%）を加えて学習したものです。もう一方の candidate は `v2` と `v3` の選択的 Attn+SSM soup（`alpha=0.10`、`mlp=0.0`、`attn=0.20`、`ssm=0.12`、GGUF `Q8_0`）です。
+
+| Candidate | `val_v5` Acc | Frozen Sealed-Proxy v1 | Blind JevBench-231 | Safety-JA |
+| --- | ---: | --- | --- | --- |
+| `v3` standalone BF16（`sel_comp_med`） | **89.91%** | 75.24%（`bbh_temporal_logic` 66.7% -> 71.7〜73.3%、+5.0〜+6.7 pp） | 82.68% (191/231、Hard 64.0%) | 98.33% |
+| `v2 + v3` 選択的 Attn+SSM soup（GGUF Q8_0） | 86.64%（calibrated ECE 0.0173） | 75.95%（Int 62.39、ECE 0.0663、`folio_logic` 76.67%） | 82.68% (191/231、Hard 63.96%、Gap +6.73 pp) | — |
+
+両 candidate とも `bbh_temporal_logic` のような対象 family では改善したものの、frozen Sealed-Proxy v1 gate の全体 accuracy では `Sav-4B v2 Q8_0`（Sealed-Proxy 76.67% / `-np 1` 再測定 76.19%、JevBench-231 83.98%）を上回りませんでした。したがって `Sav-4B v2` が引き続き既定の shipping System-2 model です。`sav-4b-v3` は `scripts/serve_cascade.sh` が artifact の存在を検出した場合に限り、`Sav-4B v2` より先の候補として起動できます。
+
 ## 再現コマンド
 
 ### テストとリント
@@ -365,6 +420,18 @@ Cyclic TTA（`tta_rotations=1`）は ECE / Brier を下げる一方、selective 
   --include-hf \
   --hf-per-source 2000 \
   --val-ratio 0.08
+```
+
+### `hard_reasoning_v6` データ生成
+
+`data/builders/hard_reasoning_v6.py` は deterministic + HF train-only の targeted hard-reasoning rows を生成します。`--include-hf` で `tasksource/proofwriter` など train split のみの HF source を読み込み、`--jevbench-dir` と `--exclude-jsonl` で leakage filter の参照（`sealed_proxy_v1.jsonl`、`val_v5`）を指定します。
+
+```bash
+.venv/bin/python -m data.builders.hard_reasoning_v6 \
+  --output data/processed_v6/hard_reasoning_v6.jsonl \
+  --include-hf \
+  --jevbench-dir var/jevbench/datasets/public \
+  --exclude-jsonl var/eval/sealed_proxy_v1.jsonl data/processed_v5/val.jsonl
 ```
 
 ### Piccolo-4B distillation + full-parameter SFT + RLCD

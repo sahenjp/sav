@@ -79,6 +79,9 @@ def create_app(engine: DecisionEngine) -> FastAPI:
             payload["tta_rotations"] = tta_rotations
         if engine.backend == "cascade":
             payload["cascade_threshold"] = getattr(engine, "threshold", None)
+            payload["cascade_max_fast_tokens"] = getattr(engine, "max_fast_tokens", None)
+        if getattr(engine, "load_in_4bit", False):
+            payload["load_in_4bit"] = True
         return payload
 
     @app.get("/v1/metrics")
@@ -117,6 +120,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--heavy-llama-url", default="http://127.0.0.1:8082")
     parser.add_argument("--heavy-tokenizer", default=None, help="HF tokenizer path for the cascade heavy model")
     parser.add_argument("--cascade-threshold", type=float, default=0.80)
+    parser.add_argument("--cascade-max-fast-tokens", type=int, default=None)
+    parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--twice-max-tokens", type=int, default=2048)
     parser.add_argument("--tta-rotations", type=int, default=0)
     parser.add_argument("--tta-gate-confidence", type=float, default=None)
@@ -126,6 +131,16 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if not 0.0 <= args.cascade_threshold <= 1.0:
         parser.error("--cascade-threshold must be between 0.0 and 1.0")
+    if args.cascade_max_fast_tokens is not None:
+        if args.backend != "cascade":
+            parser.error("--cascade-max-fast-tokens is only supported with --backend cascade")
+        if args.cascade_max_fast_tokens < 1:
+            parser.error("--cascade-max-fast-tokens must be greater than or equal to 1")
+    if args.load_in_4bit:
+        if args.backend != "torch":
+            parser.error("--load-in-4bit is only supported with --backend torch")
+        if args.device is None or args.device.split(":", 1)[0].lower() == "cpu":
+            parser.error("--load-in-4bit requires a non-CPU --device")
     if args.twice_max_tokens <= 0:
         parser.error("--twice-max-tokens must be greater than 0")
     if args.tta_rotations < 0:
@@ -151,6 +166,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             twice_max_tokens=args.twice_max_tokens,
             tta_rotations=args.tta_rotations,
             tta_gate_confidence=args.tta_gate_confidence,
+            load_in_4bit=args.load_in_4bit,
         )
     elif args.backend == "loop":
         from .engine.loop_engine import SavLoopDecisionEngine
@@ -189,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 fast_engine,
                 heavy_engine,
                 threshold=args.cascade_threshold,
+                max_fast_tokens=args.cascade_max_fast_tokens,
                 model_name=args.model,
             )
         except Exception:

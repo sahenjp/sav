@@ -15,7 +15,7 @@ if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
   fi
 fi
 
-# ---- Heavy model (System-2): Sav-4B v2 preferred, Sav-4B/Sav-2B fallback ----
+# ---- Heavy model (System-2): Sav-4B v3 preferred, v2/v1/Sav-2B fallback ----
 # Sav-4B Q8_0 is the most accurate local heavy artifact. Q5_K_M is next in the
 # default order because it keeps 81.82% JevBench accuracy in a 3.0 GB artifact.
 heavy_gguf_custom=0
@@ -24,6 +24,10 @@ if [[ -n "${HEAVY_GGUF_PATH+x}" ]]; then
 fi
 if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
   heavy_candidates=(
+    "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q8_0.gguf"
+    "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q5_k_m.gguf"
+    "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q6_k.gguf"
+    "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q4_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q8_0.gguf"
     "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q5_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-q6_k.gguf"
@@ -51,12 +55,16 @@ fi
 infer_heavy_tokenizer_dir() {
   local path_lower
   path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$path_lower" == *sav-4b-v2* ]]; then
+  if [[ "$path_lower" == *sav-4b-v3* ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v3/merged"
+  elif [[ "$path_lower" == *sav-4b-v2* ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v2/merged"
   elif [[ "$path_lower" == *sav-4b* ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
   elif [[ "$path_lower" == *sav-2b* ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  elif [[ -d "$ROOT_DIR/var/models/sav-4b-v3/merged" ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v3/merged"
   elif [[ -d "$ROOT_DIR/var/models/sav-4b-v2/merged" ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v2/merged"
   elif [[ -d "$ROOT_DIR/var/models/sav-4b/merged" ]]; then
@@ -68,7 +76,7 @@ infer_heavy_tokenizer_dir() {
 if [[ -z "${HEAVY_TOKENIZER_DIR+x}" ]]; then
   if [[ "$heavy_gguf_custom" -eq 1 ]]; then
     heavy_path_lower="$(printf '%s' "$HEAVY_GGUF_PATH" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$heavy_path_lower" != *sav-4b-v2* && "$heavy_path_lower" != *sav-4b* && "$heavy_path_lower" != *sav-2b* ]]; then
+    if [[ "$heavy_path_lower" != *sav-4b-v3* && "$heavy_path_lower" != *sav-4b-v2* && "$heavy_path_lower" != *sav-4b* && "$heavy_path_lower" != *sav-2b* ]]; then
       echo "HEAVY_TOKENIZER_DIR must be set explicitly for custom HEAVY_GGUF_PATH: $HEAVY_GGUF_PATH" >&2
       exit 1
     fi
@@ -86,6 +94,8 @@ HEAVY_CTX_SIZE="${HEAVY_CTX_SIZE:-16384}"
 TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-6000}"
 TTA_ROTATIONS="${TTA_ROTATIONS:-0}"
 TTA_GATE_CONFIDENCE="${TTA_GATE_CONFIDENCE:-}"
+CASCADE_MAX_FAST_TOKENS="${CASCADE_MAX_FAST_TOKENS:-}"
+SLOTS="${SLOTS:-1}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-30}"
 
 if [[ ! -f "$FAST_GGUF_PATH" ]]; then
@@ -125,6 +135,18 @@ if ! [[ "$TTA_ROTATIONS" =~ ^[0-9]+$ ]]; then
   echo "TTA_ROTATIONS must be a non-negative integer, got: $TTA_ROTATIONS" >&2
   exit 1
 fi
+if [[ -n "$TTA_GATE_CONFIDENCE" ]] && ! [[ "$TTA_GATE_CONFIDENCE" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]]; then
+  echo "TTA_GATE_CONFIDENCE must be in [0.0, 1.0], got: $TTA_GATE_CONFIDENCE" >&2
+  exit 1
+fi
+if [[ -n "$CASCADE_MAX_FAST_TOKENS" ]] && { ! [[ "$CASCADE_MAX_FAST_TOKENS" =~ ^[0-9]+$ ]] || [[ "$CASCADE_MAX_FAST_TOKENS" -lt 1 ]]; }; then
+  echo "CASCADE_MAX_FAST_TOKENS must be a positive integer, got: $CASCADE_MAX_FAST_TOKENS" >&2
+  exit 1
+fi
+if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [[ "$SLOTS" -lt 1 ]]; then
+  echo "SLOTS must be a positive integer, got: $SLOTS" >&2
+  exit 1
+fi
 
 SERVE_PID=""
 FAST_LLAMA_PID=""
@@ -162,6 +184,7 @@ llama-server \
   --port "$FAST_LLAMA_PORT" \
   -ngl "$NGL" \
   -c "$CTX_SIZE" \
+  -np "$SLOTS" \
   -fa on \
   --log-disable &
 FAST_LLAMA_PID=$!
@@ -172,6 +195,7 @@ llama-server \
   --port "$HEAVY_LLAMA_PORT" \
   -ngl "$NGL" \
   -c "$HEAVY_CTX_SIZE" \
+  -np "$SLOTS" \
   -fa on \
   --log-disable &
 HEAVY_LLAMA_PID=$!
@@ -215,6 +239,9 @@ SAV_SERVE_ARGS=(
 )
 if [[ -n "$TTA_GATE_CONFIDENCE" ]]; then
   SAV_SERVE_ARGS+=(--tta-gate-confidence "$TTA_GATE_CONFIDENCE")
+fi
+if [[ -n "$CASCADE_MAX_FAST_TOKENS" ]]; then
+  SAV_SERVE_ARGS+=(--cascade-max-fast-tokens "$CASCADE_MAX_FAST_TOKENS")
 fi
 "$ROOT_DIR/.venv/bin/sav-serve" "${SAV_SERVE_ARGS[@]}" &
 SERVE_PID=$!

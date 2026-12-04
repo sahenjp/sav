@@ -6,6 +6,7 @@ package remains importable in lightweight environments.
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 from collections.abc import Sequence
 from typing import Literal
@@ -30,6 +31,7 @@ class TorchDecisionEngine(DecisionEngine):
         twice_max_tokens: int = 2048,
         tta_rotations: int = 0,
         tta_gate_confidence: float | None = None,
+        load_in_4bit: bool = False,
     ):
         try:
             import torch
@@ -45,6 +47,25 @@ class TorchDecisionEngine(DecisionEngine):
 
         self.torch = torch
         self.model_name_or_path = model_name_or_path
+        self.load_in_4bit = load_in_4bit
+
+        target_device = torch.device(device) if device else torch.device("cpu")
+        bitsandbytes_config = None
+        if load_in_4bit:
+            if importlib.util.find_spec("bitsandbytes") is None:
+                raise RuntimeError(
+                    "load_in_4bit requires the bitsandbytes package to be installed"
+                )
+            if target_device.type == "cpu":
+                raise RuntimeError("load_in_4bit requires a non-CPU device")
+            try:
+                from transformers import BitsAndBytesConfig
+            except ImportError as exc:
+                raise RuntimeError(
+                    "load_in_4bit requires a transformers version with BitsAndBytesConfig"
+                ) from exc
+            bitsandbytes_config = BitsAndBytesConfig
+
         tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
 
         probe_config = None
@@ -56,7 +77,18 @@ class TorchDecisionEngine(DecisionEngine):
             probe_config = None
 
         torch_dtype = getattr(torch, dtype) if dtype else None
+        resolved_dtype = torch_dtype or torch.float16
         load_kwargs = {"dtype": torch_dtype} if torch_dtype is not None else {}
+        if load_in_4bit:
+            self.device = target_device
+            load_kwargs["dtype"] = resolved_dtype
+            load_kwargs["quantization_config"] = bitsandbytes_config(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=resolved_dtype,
+                bnb_4bit_use_double_quant=True,
+            )
+            load_kwargs["device_map"] = {"": self.device}
         if attention_mode == "bidirectional_prompt":
             load_kwargs["attn_implementation"] = "sdpa"
         model_type = getattr(probe_config, "model_type", None)
@@ -65,7 +97,7 @@ class TorchDecisionEngine(DecisionEngine):
             self.model = model_class.from_pretrained(model_name_or_path, **load_kwargs)
         except TypeError:
             fallback_kwargs = dict(load_kwargs)
-            if torch_dtype is not None and "dtype" in fallback_kwargs:
+            if "dtype" in fallback_kwargs:
                 fallback_kwargs["torch_dtype"] = fallback_kwargs.pop("dtype")
             try:
                 self.model = model_class.from_pretrained(model_name_or_path, **fallback_kwargs)
@@ -73,9 +105,10 @@ class TorchDecisionEngine(DecisionEngine):
                 fallback_kwargs.pop("attn_implementation", None)
                 self.model = model_class.from_pretrained(model_name_or_path, **fallback_kwargs)
 
-        if device:
+        if device and not load_in_4bit:
             self.model = self.model.to(device)
-        self.device = torch.device(device) if device else next(self.model.parameters()).device
+        if not load_in_4bit:
+            self.device = torch.device(device) if device else next(self.model.parameters()).device
         self.model.eval()
 
         inner = getattr(self.model, "model", self.model)

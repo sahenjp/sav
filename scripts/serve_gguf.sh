@@ -30,6 +30,7 @@ CTX_SIZE="${CTX_SIZE:-8192}"
 TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-2048}"
 TTA_ROTATIONS="${TTA_ROTATIONS:-0}"
 TTA_GATE_CONFIDENCE="${TTA_GATE_CONFIDENCE:-}"
+SLOTS="${SLOTS:-1}"
 
 if [[ ! -f "$GGUF_PATH" ]]; then
   echo "GGUF file not found: $GGUF_PATH" >&2
@@ -45,6 +46,14 @@ if ! [[ "$TWICE_MAX_TOKENS" =~ ^[0-9]+$ ]] || [[ "$TWICE_MAX_TOKENS" -lt 1 ]]; t
 fi
 if ! [[ "$TTA_ROTATIONS" =~ ^[0-9]+$ ]]; then
   echo "TTA_ROTATIONS must be a non-negative integer, got: $TTA_ROTATIONS" >&2
+  exit 1
+fi
+if [[ -n "$TTA_GATE_CONFIDENCE" ]] && ! [[ "$TTA_GATE_CONFIDENCE" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]]; then
+  echo "TTA_GATE_CONFIDENCE must be in [0.0, 1.0], got: $TTA_GATE_CONFIDENCE" >&2
+  exit 1
+fi
+if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [[ "$SLOTS" -lt 1 ]]; then
+  echo "SLOTS must be a positive integer, got: $SLOTS" >&2
   exit 1
 fi
 
@@ -77,6 +86,7 @@ llama-server \
   --port "$LLAMA_PORT" \
   -ngl "$NGL" \
   -c "$CTX_SIZE" \
+  -np "$SLOTS" \
   -fa on \
   --log-disable &
 LLAMA_PID=$!

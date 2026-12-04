@@ -13,8 +13,8 @@ from sav.engine.cascade_engine import CascadeDecisionEngine
 from sav.engine.llamacpp_engine import LlamaCppDecisionEngine
 from sav.engine.mock_engine import MockDecisionEngine, MockTokenizer
 from sav.engine.torch_engine import TorchDecisionEngine
-from sav.layout import CompiledRow
-from sav.schema import SystemOneRequest
+from sav.layout import CompiledRow, DecisionLayout, render_question, render_state
+from sav.schema import NoulAnswer, SystemOneRequest, SystemOneResponse, UsageInfo
 from sav.server import create_app
 from sav.server import main as server_main
 
@@ -43,6 +43,254 @@ def valid_payload():
         "layout": "header",
         "repeat_mode": "never",
     }
+
+
+class CountingCascadeEngine:
+    backend = "counting-cascade"
+    attention_mode = "causal"
+    model_name_or_path = "counting-cascade"
+
+    def __init__(self, yes_probability=0.99, latency_ms=1.0):
+        self.yes_probability = yes_probability
+        self.latency_ms = latency_ms
+        self.calls = 0
+
+    def decide(self, request):
+        self.calls += 1
+        answers = {
+            question_id: NoulAnswer(
+                noul=self.yes_probability,
+                probabilities={
+                    "no": 1.0 - self.yes_probability,
+                    "yes": self.yes_probability,
+                },
+            )
+            for question_id in request.questions
+        }
+        return SystemOneResponse(
+            model=request.model,
+            answers=answers,
+            usage=UsageInfo(
+                input_tokens=10,
+                questions=len(request.questions),
+                repeated=False,
+                latency_ms=self.latency_ms,
+                attention_mode=self.attention_mode,
+            ),
+        )
+
+    def close(self):
+        pass
+
+
+def cascade_test_request(state):
+    return SystemOneRequest.model_validate(
+        {
+            "model": "sav-test",
+            "state": state,
+            "questions": {
+                "correct": {"type": "noul", "instructions": "Is this correct?"},
+            },
+            "layout": "header",
+            "repeat_mode": "never",
+        }
+    )
+
+
+def cascade_repeat_request(state, repeat_mode):
+    return SystemOneRequest.model_validate(
+        {
+            "model": "sav-test",
+            "state": state,
+            "questions": {
+                "correct": {"type": "noul", "instructions": "Is this correct?"},
+            },
+            "layout": "header",
+            "repeat_mode": repeat_mode,
+        }
+    )
+
+
+def fallback_char_estimate(request):
+    """Mirror the cascade engine's no-layout character heuristic."""
+    parts = [render_state(request.state)]
+    for question in request.questions.values():
+        question_text, option_texts, _option_keys, _score_values = render_question(question)
+        parts.append(question_text)
+        parts.extend(option_texts)
+    return len("\n".join(parts)) // 4
+
+
+class LayoutCountingEngine(CountingCascadeEngine):
+    """Counting engine exposing a real prompt layout for cascade token estimates."""
+
+    def __init__(self, *, twice_max_tokens=2048, latency_ms=1.0):
+        super().__init__(latency_ms=latency_ms)
+        self.layout = DecisionLayout(MockTokenizer(), twice_max_tokens=twice_max_tokens)
+
+
+def test_cascade_max_fast_tokens_short_request_uses_confident_fast_engine():
+    fast = CountingCascadeEngine(latency_ms=1.0)
+    heavy = CountingCascadeEngine(latency_ms=2.5)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=8)
+
+    response = engine.decide(cascade_test_request("tiny"))
+
+    assert fast.calls == 1
+    assert heavy.calls == 0
+    assert response.usage.escalated_questions == []
+    assert response.usage.fast_latency_ms == pytest.approx(1.0)
+    assert response.usage.heavy_latency_ms == 0.0
+
+
+def test_cascade_max_fast_tokens_long_request_bypasses_fast_engine():
+    fast = CountingCascadeEngine(latency_ms=1.0)
+    heavy = CountingCascadeEngine(latency_ms=2.5)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=8)
+
+    response = engine.decide(cascade_test_request("x" * 80))
+
+    fast_calls = fast.calls
+    heavy_calls = heavy.calls
+    assert fast_calls == 0
+    assert heavy_calls == 1
+    assert response.usage.fast_latency_ms == 0.0
+    assert response.usage.heavy_latency_ms == pytest.approx(2.5)
+    assert response.usage.escalated_questions == ["correct"]
+    assert response.usage.cascade_threshold == pytest.approx(0.8)
+
+
+def test_cascade_max_fast_tokens_constructor_validation():
+    fast = CountingCascadeEngine()
+    heavy = CountingCascadeEngine()
+    for invalid in (0, -1):
+        with pytest.raises(ValueError, match="max_fast_tokens"):
+            CascadeDecisionEngine(fast, heavy, max_fast_tokens=invalid)
+
+
+def test_cascade_layout_repeat_always_bypasses_when_repeated_row_exceeds_limit():
+    fast = LayoutCountingEngine(latency_ms=1.0)
+    heavy = CountingCascadeEngine(latency_ms=2.5)
+    once_rows, _ = fast.layout.compile_request(cascade_repeat_request("tiny context", "never"))
+    once_max = max(len(row.input_ids) for row in once_rows)
+    twice_rows, _ = fast.layout.compile_request(cascade_repeat_request("tiny context", "always"))
+    twice_max = max(len(row.input_ids) for row in twice_rows)
+    assert once_max < twice_max
+
+    # the budget admits the single-pass row but not the repeated row
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_max)
+
+    response = engine.decide(cascade_repeat_request("tiny context", "always"))
+
+    assert fast.calls == 0
+    assert heavy.calls == 1
+    assert response.usage.escalated_questions == ["correct"]
+    assert response.usage.fast_latency_ms == 0.0
+    assert response.usage.heavy_latency_ms == pytest.approx(2.5)
+
+
+def test_cascade_layout_repeat_auto_bypasses_only_when_twice_max_tokens_repeats():
+    repeating = LayoutCountingEngine(twice_max_tokens=2048, latency_ms=1.0)
+    repeating_heavy = CountingCascadeEngine(latency_ms=2.5)
+    once_rows, _ = repeating.layout.compile_request(cascade_repeat_request("tiny context", "never"))
+    once_max = max(len(row.input_ids) for row in once_rows)
+    auto_rows, auto_meta = repeating.layout.compile_request(
+        cascade_repeat_request("tiny context", "auto")
+    )
+    assert auto_meta["repeated"] is True
+    auto_max = max(len(row.input_ids) for row in auto_rows)
+    assert auto_max > once_max
+
+    engine = CascadeDecisionEngine(
+        repeating, repeating_heavy, threshold=0.8, max_fast_tokens=once_max
+    )
+
+    response = engine.decide(cascade_repeat_request("tiny context", "auto"))
+
+    assert repeating.calls == 0
+    assert repeating_heavy.calls == 1
+    assert response.usage.escalated_questions == ["correct"]
+    assert response.usage.fast_latency_ms == 0.0
+
+    # a tight twice_max_tokens keeps the auto request single-pass, so the
+    # repeated-row budget is never exceeded and the fast engine answers
+    tight = LayoutCountingEngine(twice_max_tokens=1, latency_ms=1.0)
+    tight_heavy = CountingCascadeEngine(latency_ms=2.5)
+    tight_rows, tight_meta = tight.layout.compile_request(cascade_repeat_request("tiny context", "auto"))
+    assert tight_meta["repeated"] is False
+    assert max(len(row.input_ids) for row in tight_rows) == once_max
+
+    engine = CascadeDecisionEngine(tight, tight_heavy, threshold=0.8, max_fast_tokens=once_max)
+
+    response = engine.decide(cascade_repeat_request("tiny context", "auto"))
+
+    assert tight.calls == 1
+    assert tight_heavy.calls == 0
+    assert response.usage.escalated_questions == []
+    assert response.usage.fast_latency_ms == pytest.approx(1.0)
+
+
+def test_cascade_fallback_multi_question_long_text_bypasses_with_tiny_state():
+    fast = CountingCascadeEngine(latency_ms=1.0)
+    heavy = CountingCascadeEngine(latency_ms=2.5)
+    tiny_state = {"note": "tiny"}
+    long_request = SystemOneRequest.model_validate(
+        {
+            "model": "sav-test",
+            "state": tiny_state,
+            "questions": {
+                f"q{index}": {
+                    "type": "choice",
+                    "instructions": f"Decide carefully for question {index}. " * 8,
+                    "criteria": {f"opt{index}a": "Alpha " * 30, f"opt{index}b": "Beta " * 30},
+                }
+                for index in range(4)
+            },
+            "layout": "header",
+            "repeat_mode": "never",
+        }
+    )
+    short_request = cascade_test_request(tiny_state)
+    short_estimate = fallback_char_estimate(short_request)
+    long_estimate = fallback_char_estimate(long_request)
+    assert short_estimate < long_estimate
+
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=short_estimate)
+
+    response = engine.decide(short_request)
+    assert fast.calls == 1
+    assert heavy.calls == 0
+
+    response = engine.decide(long_request)
+    assert fast.calls == 1
+    assert heavy.calls == 1
+    assert response.usage.escalated_questions == list(long_request.questions)
+    assert response.usage.fast_latency_ms == 0.0
+    assert response.usage.heavy_latency_ms == pytest.approx(2.5)
+
+
+def test_cascade_fallback_repeat_always_doubles_estimate_into_bypass():
+    fast = CountingCascadeEngine(latency_ms=1.0)
+    heavy = CountingCascadeEngine(latency_ms=2.5)
+    once_request = cascade_repeat_request("x" * 32, "never")
+    once_estimate = fallback_char_estimate(once_request)
+    assert once_estimate >= 1
+
+    # the single-pass estimate fits the budget exactly
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_estimate)
+
+    response = engine.decide(once_request)
+    assert fast.calls == 1
+    assert heavy.calls == 0
+
+    # repeating the same request doubles the fallback estimate past the budget
+    response = engine.decide(cascade_repeat_request("x" * 32, "always"))
+
+    assert fast.calls == 1
+    assert heavy.calls == 1
+    assert response.usage.escalated_questions == ["correct"]
+    assert response.usage.fast_latency_ms == 0.0
+    assert response.usage.heavy_latency_ms == pytest.approx(2.5)
 
 
 def test_systemone_returns_all_answer_types():
@@ -401,10 +649,20 @@ def test_health_reports_twice_max_tokens_and_tta_rotations_when_available():
     assert body["tta_rotations"] == 2
 
 
+def test_health_reports_load_in_4bit_when_enabled():
+    engine = PositionBiasDecisionEngine()
+    engine.load_in_4bit = True
+    client = TestClient(create_app(engine))
+
+    body = client.get("/health").json()
+
+    assert body["load_in_4bit"] is True
+
+
 def test_health_reports_cascade_heavy_tta_configuration():
     fast = PositionBiasDecisionEngine(twice_max_tokens=2048, tta_rotations=0)
     heavy = PositionBiasDecisionEngine(twice_max_tokens=321, tta_rotations=2)
-    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=123)
     client = TestClient(create_app(engine))
 
     body = client.get("/health").json()
@@ -412,6 +670,7 @@ def test_health_reports_cascade_heavy_tta_configuration():
     assert body["backend"] == "cascade"
     assert body["twice_max_tokens"] == 321
     assert body["tta_rotations"] == 2
+    assert body["cascade_max_fast_tokens"] == 123
 
 
 def test_server_rejects_invalid_twice_and_tta_flag_values(capsys):
@@ -531,3 +790,76 @@ def test_server_cascade_applies_tta_flags_only_to_heavy_engine(monkeypatch):
     assert heavy_engine.kwargs["tta_rotations"] == 2
     assert heavy_engine.kwargs["tta_gate_confidence"] == pytest.approx(0.4)
     assert fast_engine.closed and heavy_engine.closed
+
+
+def test_server_passes_cascade_max_fast_tokens_to_cascade_engine(monkeypatch):
+    import uvicorn
+
+    import sav.engine.cascade_engine as cascade_module
+    import sav.engine.llamacpp_engine as llamacpp_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+    monkeypatch.setattr(cascade_module, "CascadeDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(
+        [
+            "--backend",
+            "cascade",
+            "--cascade-max-fast-tokens",
+            "321",
+        ]
+    )
+
+    cascade_engine = FakeCliEngine.instances[-1]
+    assert cascade_engine.kwargs["max_fast_tokens"] == 321
+
+
+def test_server_passes_load_in_4bit_to_torch_engine(monkeypatch):
+    import uvicorn
+
+    import sav.engine.torch_engine as torch_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch_module, "TorchDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(["--backend", "torch", "--device", "cuda", "--load-in-4bit"])
+
+    torch_engine = FakeCliEngine.instances[0]
+    assert torch_engine.kwargs["load_in_4bit"] is True
+
+
+def test_server_rejects_invalid_cascade_max_fast_tokens_and_load_in_4bit(capsys):
+    invalid_argv = [
+        ["--cascade-max-fast-tokens", "0"],
+        ["--cascade-max-fast-tokens", "-1"],
+        ["--load-in-4bit"],
+        ["--backend", "torch", "--load-in-4bit"],
+        ["--backend", "torch", "--device", "cpu", "--load-in-4bit"],
+        ["--backend", "llamacpp", "--device", "cuda", "--load-in-4bit"],
+    ]
+    for argv in invalid_argv:
+        with pytest.raises(SystemExit) as exc_info:
+            server_main(argv)
+        assert exc_info.value.code == 2
+
+    error_output = capsys.readouterr().err
+    assert "--cascade-max-fast-tokens" in error_output
+    assert "--load-in-4bit" in error_output
+
+
+def test_server_rejects_cascade_max_fast_tokens_for_non_cascade_backends(capsys):
+    invalid_argv = [
+        ["--backend", "llamacpp", "--cascade-max-fast-tokens", "128"],
+        ["--backend", "torch", "--cascade-max-fast-tokens", "128"],
+    ]
+    for argv in invalid_argv:
+        with pytest.raises(SystemExit) as exc_info:
+            server_main(argv)
+        assert exc_info.value.code == 2
+
+    error_output = capsys.readouterr().err
+    assert "--cascade-max-fast-tokens" in error_output
+    assert "only supported with --backend cascade" in error_output

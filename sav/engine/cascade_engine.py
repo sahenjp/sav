@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..layout import render_question, render_state
 from ..schema import SystemOneRequest, SystemOneResponse, UsageInfo
 
 
@@ -24,23 +25,55 @@ class CascadeDecisionEngine:
         heavy_engine,
         *,
         threshold: float = 0.80,
+        max_fast_tokens: int | None = None,
         model_name: str = "sav-cascade",
     ):
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"cascade threshold must be in [0.0, 1.0], got {threshold!r}")
+        if max_fast_tokens is not None and max_fast_tokens < 1:
+            raise ValueError(f"max_fast_tokens must be greater than or equal to 1, got {max_fast_tokens!r}")
         self.fast_engine = fast_engine
         self.heavy_engine = heavy_engine
         self.threshold = float(threshold)
+        self.max_fast_tokens = max_fast_tokens
         self.model_name_or_path = model_name
         self.attention_mode = getattr(fast_engine, "attention_mode", "causal")
 
     def decide(self, request: SystemOneRequest) -> SystemOneResponse:
-        fast_resp = self.fast_engine.decide(request)
         eff_threshold = (
             request.escalation_threshold
             if request.escalation_threshold is not None
             else self.threshold
         )
+
+        if self.max_fast_tokens is not None:
+            layout = getattr(self.fast_engine, "layout", None)
+            if layout is not None:
+                rows, _ = layout.compile_request(request)
+                est_tokens = max(len(row.input_ids) for row in rows)
+            else:
+                rendered_parts = [render_state(request.state)]
+                for question in request.questions.values():
+                    question_text, option_texts, _option_keys, _score_values = render_question(question)
+                    rendered_parts.append(question_text)
+                    rendered_parts.extend(option_texts)
+                est_tokens = len("\n".join(rendered_parts)) // 4
+                if request.repeat_mode == "always":
+                    est_tokens *= 2
+
+            if est_tokens > self.max_fast_tokens:
+                heavy_resp = self.heavy_engine.decide(request)
+                usage = heavy_resp.usage.model_copy(
+                    update={
+                        "escalated_questions": list(request.questions.keys()),
+                        "cascade_threshold": eff_threshold,
+                        "fast_latency_ms": 0.0,
+                        "heavy_latency_ms": heavy_resp.usage.latency_ms,
+                    }
+                )
+                return heavy_resp.model_copy(update={"usage": usage})
+
+        fast_resp = self.fast_engine.decide(request)
         uncertain_qids = [
             qid
             for qid, ans in fast_resp.answers.items()
