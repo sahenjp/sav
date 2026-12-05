@@ -53,6 +53,7 @@ class MockDecisionEngine(DecisionEngine):
         attention_mode: str = "causal",
         max_row_tokens: int = 32768,
         twice_max_tokens: int = 2048,
+        echo_long_questions: bool = False,
     ):
         self.seed = seed
         self.logit_callback = logit_callback
@@ -62,6 +63,7 @@ class MockDecisionEngine(DecisionEngine):
             attention_mode=attention_mode,  # type: ignore[arg-type]
             max_row_tokens=max_row_tokens,
             twice_max_tokens=twice_max_tokens,
+            echo_long_questions=echo_long_questions,
         )
 
     def _hash_logit(self, row: CompiledRow, key: str) -> float:

@@ -11,7 +11,13 @@ from pydantic import ValidationError
 from sav.engine.base import logits_to_answer, softmax_temperature
 from sav.engine.llamacpp_engine import extract_candidate_logits_from_completion
 from sav.engine.mock_engine import MockDecisionEngine, MockTokenizer
-from sav.layout import DecisionLayout, annotate_indices, render_question, render_state
+from sav.layout import (
+    QUESTION_ECHO_HEAD,
+    DecisionLayout,
+    annotate_indices,
+    render_question,
+    render_state,
+)
 from sav.schema import ChoiceQuestion, ScoreQuestion, SystemOneRequest
 
 
@@ -326,3 +332,160 @@ def test_repeat_auto_skips_when_any_twice_row_would_overflow_max_row_tokens():
     assert not meta["repeated"]
     assert not any(row.repeated for row in rows)
     assert [row.input_ids for row in rows] == [row.input_ids for row in rows_once]
+
+
+# ---------------------------------------------------------------------------
+# Question Echo (repeat_mode="echo" / echo_long_questions)
+# ---------------------------------------------------------------------------
+
+
+def test_repeat_mode_echo_repeats_question_options_not_state():
+    engine = MockDecisionEngine()
+    rows, meta = engine.layout.compile_request(make_request(repeat_mode="echo"))
+
+    assert meta["repeated"] is False
+    assert meta["question_echo"] is True
+    assert meta["echoed_rows"] == len(rows)
+    for row in rows:
+        assert row.repeated is False
+        text = engine.tokenizer.decode(row.input_ids)
+        assert QUESTION_ECHO_HEAD in text
+        assert text.count("Context:\n") == 1
+        assert text.count("Question: ") == 2
+        assert text.index("Context:\n") < text.index(QUESTION_ECHO_HEAD)
+        assert text.index(QUESTION_ECHO_HEAD) < text.index("Question: ", text.index(QUESTION_ECHO_HEAD))
+        assert text.endswith("Answer: (")
+
+
+def test_echo_row_token_structure_inserts_header_before_tail():
+    engine = MockDecisionEngine()
+    request = make_request(repeat_mode="echo")
+    echo_rows, _ = engine.layout.compile_request(request)
+    once_rows, _ = engine.layout.compile_request(make_request(repeat_mode="never"))
+
+    texts = [render_question(question)[0] for question in request.questions.values()]
+    context_ids = engine.layout.context(request.state, texts)
+    tail_len = len(engine.layout.tail) + len(engine.layout.answer)
+    echo_header_ids = engine.layout._enc(QUESTION_ECHO_HEAD)
+
+    for echo_row, once_row in zip(echo_rows, once_rows, strict=True):
+        assert once_row.input_ids[: len(context_ids)] == context_ids
+        once_ids = once_row.input_ids[len(context_ids) :]
+        assert echo_row.input_ids == (
+            context_ids + once_ids[:-tail_len] + echo_header_ids + once_ids
+        )
+
+
+def test_echo_long_questions_auto_short_repeats_long_echoes():
+    probe = MockDecisionEngine()
+    _, once_meta = probe.layout.compile_request(make_request(repeat_mode="never"))
+    once_tokens = once_meta["request_once_tokens"]
+
+    long_state = {"text": "a fairly long state " * 40}
+    long_probe = MockDecisionEngine()
+    _, long_meta = long_probe.layout.compile_request(
+        make_request(state=long_state, repeat_mode="never")
+    )
+    assert long_meta["request_once_tokens"] > once_tokens
+
+    # short prompts: the full repeat still wins and echo never triggers
+    short_engine = MockDecisionEngine(twice_max_tokens=once_tokens, echo_long_questions=True)
+    rows, meta = short_engine.layout.compile_request(make_request(repeat_mode="auto"))
+    assert meta["repeated"] is True
+    assert meta["question_echo"] is False
+    assert meta["echoed_rows"] == 0
+    assert all(row.repeated for row in rows)
+    text = short_engine.tokenizer.decode(rows[0].input_ids)
+    assert QUESTION_ECHO_HEAD not in text
+
+    # long prompts: the full repeat no longer fits, echo takes over
+    long_engine = MockDecisionEngine(twice_max_tokens=once_tokens, echo_long_questions=True)
+    rows, meta = long_engine.layout.compile_request(
+        make_request(state=long_state, repeat_mode="auto")
+    )
+    assert meta["repeated"] is False
+    assert meta["question_echo"] is True
+    assert meta["echoed_rows"] == len(rows)
+    assert not any(row.repeated for row in rows)
+    text = long_engine.tokenizer.decode(rows[0].input_ids)
+    assert QUESTION_ECHO_HEAD in text
+    assert text.count("Context:\n") == 1
+
+
+def test_echo_long_questions_false_keeps_exact_once_token_ids():
+    long_state = {"text": "a fairly long state " * 40}
+    default_engine = MockDecisionEngine(twice_max_tokens=0)
+    baseline_rows, baseline_meta = default_engine.layout.compile_request(
+        make_request(state=long_state, repeat_mode="auto")
+    )
+
+    explicit_engine = MockDecisionEngine(twice_max_tokens=0, echo_long_questions=False)
+    rows, meta = explicit_engine.layout.compile_request(make_request(state=long_state, repeat_mode="auto"))
+
+    assert meta["question_echo"] is False
+    assert meta["echoed_rows"] == 0
+    assert meta == baseline_meta
+    assert [row.input_ids for row in rows] == [row.input_ids for row in baseline_rows]
+    text = explicit_engine.tokenizer.decode(rows[0].input_ids)
+    assert QUESTION_ECHO_HEAD not in text
+    assert text.count("Question: ") == 1
+
+
+def test_repeat_never_disables_echo_even_when_echo_long_questions_enabled():
+    engine = MockDecisionEngine(echo_long_questions=True)
+    rows, meta = engine.layout.compile_request(make_request(repeat_mode="never"))
+
+    assert meta["question_echo"] is False
+    assert meta["echoed_rows"] == 0
+    text = engine.tokenizer.decode(rows[0].input_ids)
+    assert QUESTION_ECHO_HEAD not in text
+
+
+def test_echo_auto_falls_back_to_once_when_echo_would_overflow_max_row_tokens():
+    single_question = {"q": {"type": "noul", "instructions": "Is it correct?"}}
+    probe = DecisionLayout(MockTokenizer(), max_row_tokens=10**9, twice_max_tokens=1, echo_long_questions=True)
+    once_rows, _ = probe.compile_request(
+        make_request(repeat_mode="never", questions=single_question)
+    )
+    echo_rows, echo_meta = probe.compile_request(
+        make_request(repeat_mode="auto", questions=single_question)
+    )
+
+    assert echo_meta["repeated"] is False
+    assert echo_meta["question_echo"] is True
+    once_len = len(once_rows[0].input_ids)
+    echo_len = len(echo_rows[0].input_ids)
+    assert echo_len > once_len
+
+    # auto mode falls back to the once row instead of raising
+    layout = DecisionLayout(
+        MockTokenizer(),
+        max_row_tokens=echo_len - 1,
+        twice_max_tokens=1,
+        echo_long_questions=True,
+    )
+    rows, meta = layout.compile_request(make_request(repeat_mode="auto", questions=single_question))
+    assert meta["question_echo"] is False
+    assert meta["echoed_rows"] == 0
+    assert [row.input_ids for row in rows] == [row.input_ids for row in once_rows]
+
+
+def test_explicit_echo_mode_keeps_max_row_tokens_overflow_check():
+    probe = DecisionLayout(MockTokenizer(), max_row_tokens=10**9)
+    echo_rows, _ = probe.compile_request(make_request(repeat_mode="echo"))
+    echo_len = max(len(row.input_ids) for row in echo_rows)
+
+    layout = DecisionLayout(MockTokenizer(), max_row_tokens=echo_len - 1)
+    with pytest.raises(ValueError, match="exceeding max_row_tokens"):
+        layout.compile_request(make_request(repeat_mode="echo"))
+
+
+def test_decide_propagates_question_echo_into_usage():
+    engine = MockDecisionEngine()
+
+    response = engine.decide(make_request(repeat_mode="echo"))
+    assert response.usage.question_echo is True
+    assert response.usage.repeated is False
+
+    response = engine.decide(make_request(repeat_mode="never"))
+    assert response.usage.question_echo is False

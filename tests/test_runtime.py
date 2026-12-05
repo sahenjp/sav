@@ -848,8 +848,8 @@ def run_sav_profile_block(env: dict[str, str]) -> dict[str, str]:
 def test_sav_profile_balanced_sets_threshold_and_token_budgets():
     assert run_sav_profile_block({"SAV_PROFILE": "balanced"}) == {
         "CASCADE_THRESHOLD": "0.92",
-        "CASCADE_MAX_FAST_TOKENS": "384",
-        "TWICE_MAX_TOKENS": "6000",
+        "CASCADE_MAX_FAST_TOKENS": "256",
+        "TWICE_MAX_TOKENS": "1536",
     }
 
 

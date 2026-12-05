@@ -139,11 +139,13 @@ if [[ -n "${SAV_PROFILE:-}" ]]; then
     accurate) ;;
     balanced)
       if [[ -z "${CASCADE_THRESHOLD:-}" ]]; then CASCADE_THRESHOLD="0.92"; fi
-      if [[ -z "${CASCADE_MAX_FAST_TOKENS:-}" ]]; then CASCADE_MAX_FAST_TOKENS="384"; fi
-      if [[ -z "${TWICE_MAX_TOKENS:-}" ]]; then TWICE_MAX_TOKENS="6000"; fi
+      if [[ -z "${CASCADE_MIN_MARGIN:-}" ]]; then CASCADE_MIN_MARGIN="0.85"; fi
+      if [[ -z "${CASCADE_MAX_FAST_TOKENS:-}" ]]; then CASCADE_MAX_FAST_TOKENS="256"; fi
+      if [[ -z "${TWICE_MAX_TOKENS:-}" ]]; then TWICE_MAX_TOKENS="1536"; fi
       ;;
     fast)
       if [[ -z "${CASCADE_THRESHOLD:-}" ]]; then CASCADE_THRESHOLD="0.85"; fi
+      if [[ -z "${CASCADE_MIN_MARGIN:-}" ]]; then CASCADE_MIN_MARGIN="0.75"; fi
       if [[ -z "${CASCADE_MAX_FAST_TOKENS:-}" ]]; then CASCADE_MAX_FAST_TOKENS="384"; fi
       if [[ -z "${TWICE_MAX_TOKENS:-}" ]]; then TWICE_MAX_TOKENS="1536"; fi
       ;;
@@ -156,6 +158,30 @@ fi
 CASCADE_THRESHOLD="${CASCADE_THRESHOLD:-0.80}"
 TWICE_MAX_TOKENS="${TWICE_MAX_TOKENS:-6000}"
 # --- sav-profile end
+
+# --- cascade-min-margin begin
+CASCADE_MIN_MARGIN="${CASCADE_MIN_MARGIN:-}"
+if [[ -n "$CASCADE_MIN_MARGIN" ]] && ! [[ "$CASCADE_MIN_MARGIN" =~ ^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$ ]]; then
+  echo "CASCADE_MIN_MARGIN must be in [0.0, 1.0], got: $CASCADE_MIN_MARGIN" >&2
+  exit 1
+fi
+CASCADE_MARGIN_ARGS=()
+if [[ -n "$CASCADE_MIN_MARGIN" ]]; then
+  CASCADE_MARGIN_ARGS+=(--cascade-min-margin "$CASCADE_MIN_MARGIN")
+fi
+# --- cascade-min-margin end
+
+# --- echo-questions begin
+ECHO_LONG_QUESTIONS="${ECHO_LONG_QUESTIONS:-1}"
+if ! [[ "$ECHO_LONG_QUESTIONS" =~ ^[01]$ ]]; then
+  echo "ECHO_LONG_QUESTIONS must be 0 or 1, got: $ECHO_LONG_QUESTIONS" >&2
+  exit 1
+fi
+ECHO_SERVE_ARGS=()
+if [[ "$ECHO_LONG_QUESTIONS" == "1" ]]; then
+  ECHO_SERVE_ARGS+=(--echo-long-questions)
+fi
+# --- echo-questions end
 
 if [[ ! -f "$FAST_GGUF_PATH" ]]; then
   echo "Fast GGUF file not found: $FAST_GGUF_PATH" >&2
@@ -426,6 +452,8 @@ fi
 if [[ -n "$CASCADE_MAX_FAST_TOKENS" ]]; then
   SAV_SERVE_ARGS+=(--cascade-max-fast-tokens "$CASCADE_MAX_FAST_TOKENS")
 fi
+SAV_SERVE_ARGS+=("${CASCADE_MARGIN_ARGS[@]}")
+SAV_SERVE_ARGS+=("${ECHO_SERVE_ARGS[@]}")
 SAV_SERVE="$ROOT_DIR/.venv/bin/sav-serve"
 if [[ ! -x "$SAV_SERVE" && -x "$ROOT_DIR/.venv/Scripts/sav-serve.exe" ]]; then
   SAV_SERVE="$ROOT_DIR/.venv/Scripts/sav-serve.exe"

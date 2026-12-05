@@ -120,6 +120,7 @@ class DecisionEngine(ABC):
         twice_max_tokens: int = 2048,
         tta_rotations: int = 0,
         tta_gate_confidence: float | None = None,
+        echo_long_questions: bool = False,
     ):
         if attention_mode not in ("causal", "bidirectional_prompt"):
             raise ValueError(f"unsupported attention_mode: {attention_mode!r}")
@@ -136,12 +137,14 @@ class DecisionEngine(ABC):
         self.twice_max_tokens = twice_max_tokens
         self.tta_rotations = tta_rotations
         self.tta_gate_confidence = tta_gate_confidence
+        self.echo_long_questions = bool(echo_long_questions)
         self.default_temperatures = dict(type(self).default_temperatures)
         self.bucket_temperatures: dict[str, float] = {}
         self.layout = DecisionLayout(
             tokenizer,
             max_row_tokens=max_row_tokens,
             twice_max_tokens=twice_max_tokens,
+            echo_long_questions=self.echo_long_questions,
         )
 
     def load_calibration_if_present(self, model_dir: str) -> None:
@@ -291,6 +294,7 @@ class DecisionEngine(ABC):
                 input_tokens=int(meta["input_tokens"]) + extra_input_tokens,
                 questions=len(req.questions),
                 repeated=bool(meta["repeated"]),
+                question_echo=bool(meta.get("question_echo", False)),
                 latency_ms=latency_ms,
                 attention_mode=self.attention_mode,
             ),

@@ -238,6 +238,7 @@ class OpenAIDecisionEngine(DecisionEngine):
         twice_max_tokens: int = 2048,
         tta_rotations: int = 0,
         tta_gate_confidence: float | None = None,
+        echo_long_questions: bool = False,
         send_token_ids: bool = True,
         extra_body: dict[str, Any] | None = None,
         max_logprobs: int | None = None,
@@ -265,6 +266,7 @@ class OpenAIDecisionEngine(DecisionEngine):
             twice_max_tokens=twice_max_tokens,
             tta_rotations=tta_rotations,
             tta_gate_confidence=tta_gate_confidence,
+            echo_long_questions=echo_long_questions,
         )
         if tokenizer_path is not None:
             self.load_calibration_if_present(tokenizer_path)

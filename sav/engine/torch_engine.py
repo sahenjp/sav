@@ -90,6 +90,7 @@ class TorchDecisionEngine(DecisionEngine):
         tta_gate_confidence: float | None = None,
         load_in_4bit: bool = False,
         max_batch_size: int = 8,
+        echo_long_questions: bool = False,
     ):
         try:
             import torch
@@ -189,6 +190,7 @@ class TorchDecisionEngine(DecisionEngine):
             twice_max_tokens=twice_max_tokens,
             tta_rotations=tta_rotations,
             tta_gate_confidence=tta_gate_confidence,
+            echo_long_questions=echo_long_questions,
         )
         self.load_calibration_if_present(model_name_or_path)
 

@@ -102,9 +102,14 @@ def create_app(engine: DecisionEngine) -> FastAPI:
             payload["twice_max_tokens"] = twice_max_tokens
         if tta_rotations is not None:
             payload["tta_rotations"] = tta_rotations
+        echo_long_questions = getattr(config_engine, "echo_long_questions", None)
+        if echo_long_questions:
+            payload["echo_long_questions"] = bool(echo_long_questions)
         if engine.backend == "cascade":
             payload["cascade_threshold"] = getattr(engine, "threshold", None)
             payload["cascade_max_fast_tokens"] = getattr(engine, "max_fast_tokens", None)
+            if getattr(engine, "min_margin", None) is not None:
+                payload["cascade_min_margin"] = engine.min_margin
         if engine.backend == "openai":
             openai_url = getattr(engine, "base_url", None)
             payload["openai_url"] = _redact_url(openai_url) if openai_url else openai_url
@@ -168,6 +173,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--heavy-tokenizer", default=None, help="HF tokenizer path for the cascade heavy model")
     parser.add_argument("--cascade-threshold", type=float, default=0.80)
     parser.add_argument("--cascade-max-fast-tokens", type=int, default=None)
+    parser.add_argument(
+        "--cascade-min-margin",
+        type=float,
+        default=None,
+        help="Escalate to the heavy engine when the top-2 probability margin falls below this value",
+    )
+    parser.add_argument(
+        "--echo-long-questions",
+        action="store_true",
+        default=False,
+        help="Echo question/options (not the state) once for long prompts that skip a full repeat",
+    )
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--twice-max-tokens", type=int, default=2048)
     parser.add_argument("--tta-rotations", type=int, default=0)
@@ -181,6 +198,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if not 0.0 <= args.cascade_threshold <= 1.0:
         parser.error("--cascade-threshold must be between 0.0 and 1.0")
+    if args.cascade_min_margin is not None and (
+        not math.isfinite(args.cascade_min_margin) or not 0.0 <= args.cascade_min_margin <= 1.0
+    ):
+        parser.error("--cascade-min-margin must be between 0.0 and 1.0")
     if args.cascade_max_fast_tokens is not None:
         if args.backend != "cascade":
             parser.error("--cascade-max-fast-tokens is only supported with --backend cascade")
@@ -204,7 +225,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.backend == "mock":
         from .engine.mock_engine import MockDecisionEngine
 
-        engine = MockDecisionEngine(attention_mode=args.attention_mode)
+        engine = MockDecisionEngine(
+            attention_mode=args.attention_mode,
+            echo_long_questions=args.echo_long_questions,
+        )
     elif args.backend == "torch":
         from .engine.torch_engine import TorchDecisionEngine
 
@@ -217,6 +241,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             tta_rotations=args.tta_rotations,
             tta_gate_confidence=args.tta_gate_confidence,
             load_in_4bit=args.load_in_4bit,
+            echo_long_questions=args.echo_long_questions,
         )
     elif args.backend == "loop":
         from .engine.loop_engine import SavLoopDecisionEngine
@@ -242,6 +267,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             tta_rotations=args.tta_rotations,
             tta_gate_confidence=args.tta_gate_confidence,
             send_token_ids=not args.openai_text_prompt,
+            echo_long_questions=args.echo_long_questions,
         )
     elif args.backend == "cascade":
         from .engine.cascade_engine import CascadeDecisionEngine
@@ -254,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             twice_max_tokens=2048,
             tta_rotations=0,
             tta_gate_confidence=None,
+            echo_long_questions=args.echo_long_questions,
         )
         heavy_engine: LlamaCppDecisionEngine | None = None
         try:
@@ -264,12 +291,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                 twice_max_tokens=args.twice_max_tokens,
                 tta_rotations=args.tta_rotations,
                 tta_gate_confidence=args.tta_gate_confidence,
+                echo_long_questions=args.echo_long_questions,
             )
             engine = CascadeDecisionEngine(
                 fast_engine,
                 heavy_engine,
                 threshold=args.cascade_threshold,
                 max_fast_tokens=args.cascade_max_fast_tokens,
+                min_margin=args.cascade_min_margin,
                 model_name=args.model,
             )
         except Exception:
@@ -290,6 +319,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             twice_max_tokens=args.twice_max_tokens,
             tta_rotations=args.tta_rotations,
             tta_gate_confidence=args.tta_gate_confidence,
+            echo_long_questions=args.echo_long_questions,
         )
 
     import uvicorn

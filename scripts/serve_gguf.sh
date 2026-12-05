@@ -57,6 +57,17 @@ if [[ -n "$TTA_GATE_CONFIDENCE" ]] && ! [[ "$TTA_GATE_CONFIDENCE" =~ ^(0(\.[0-9]
   echo "TTA_GATE_CONFIDENCE must be in [0.0, 1.0], got: $TTA_GATE_CONFIDENCE" >&2
   exit 1
 fi
+# --- echo-questions begin
+ECHO_LONG_QUESTIONS="${ECHO_LONG_QUESTIONS:-1}"
+if ! [[ "$ECHO_LONG_QUESTIONS" =~ ^[01]$ ]]; then
+  echo "ECHO_LONG_QUESTIONS must be 0 or 1, got: $ECHO_LONG_QUESTIONS" >&2
+  exit 1
+fi
+ECHO_SERVE_ARGS=()
+if [[ "$ECHO_LONG_QUESTIONS" == "1" ]]; then
+  ECHO_SERVE_ARGS+=(--echo-long-questions)
+fi
+# --- echo-questions end
 if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [[ "$SLOTS" -lt 1 ]]; then
   echo "SLOTS must be a positive integer, got: $SLOTS" >&2
   exit 1
@@ -259,6 +270,7 @@ SAV_SERVE_ARGS=(
 if [[ -n "$TTA_GATE_CONFIDENCE" ]]; then
   SAV_SERVE_ARGS+=(--tta-gate-confidence "$TTA_GATE_CONFIDENCE")
 fi
+SAV_SERVE_ARGS+=("${ECHO_SERVE_ARGS[@]}")
 SAV_SERVE="$ROOT_DIR/.venv/bin/sav-serve"
 if [[ ! -x "$SAV_SERVE" && -x "$ROOT_DIR/.venv/Scripts/sav-serve.exe" ]]; then
   SAV_SERVE="$ROOT_DIR/.venv/Scripts/sav-serve.exe"

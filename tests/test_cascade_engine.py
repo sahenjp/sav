@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from sav.engine.cascade_engine import CascadeDecisionEngine
 from sav.engine.llamacpp_engine import LlamaCppDecisionEngine
 from sav.engine.mock_engine import MockTokenizer
-from sav.layout import CompiledRow
+from sav.layout import CompiledRow, DecisionLayout, render_question, render_state
 from sav.schema import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -399,3 +399,211 @@ def test_server_rejects_out_of_range_cascade_threshold(monkeypatch, capsys):
 
     with pytest.raises(AssertionError, match="must not be constructed"):
         server_main(["--backend", "cascade", "--cascade-threshold", "0.8"])
+
+
+# ---------------------------------------------------------------------------
+# max_fast_tokens token-length fix (request_once_tokens, no doubled repeat)
+# ---------------------------------------------------------------------------
+
+
+class LayoutStubEngine(StubEngine):
+    """Stub engine exposing a real prompt layout for cascade token estimates."""
+
+    def __init__(self, answers, *, twice_max_tokens: int = 2048, **kwargs):
+        super().__init__(answers, **kwargs)
+        self.layout = DecisionLayout(MockTokenizer(), twice_max_tokens=twice_max_tokens)
+
+
+def _single_question_request(**overrides) -> SystemOneRequest:
+    payload = {
+        "model": "sav-test",
+        "state": {"text": "ctx"},
+        "questions": {"q1": ChoiceQuestion(criteria={"a": "A", "b": "B"})},
+        "layout": "header",
+        "repeat_mode": "never",
+    }
+    payload.update(overrides)
+    return SystemOneRequest(**payload)
+
+
+def test_cascade_max_fast_tokens_uses_request_once_tokens_not_doubled_repeat():
+    answers = {"q1": _choice_answer({"a": 0.95, "b": 0.05})}
+    fast = LayoutStubEngine(answers, latency_ms=1.0)
+    heavy = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})}, latency_ms=2.5)
+
+    request = _single_question_request(repeat_mode="always")
+    _rows, meta = fast.layout.compile_request(request)
+    once_tokens = meta["request_once_tokens"]
+    repeated_rows, _ = fast.layout.compile_request(request)
+    assert max(len(row.input_ids) for row in repeated_rows) > once_tokens
+
+    # the repeated rows exceed the budget, but the once-token estimate fits
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_tokens)
+    response = engine.decide(request)
+
+    assert len(fast.calls) == 1
+    assert heavy.calls == []
+    assert response.usage.escalated_questions == []
+    assert response.answers["q1"].choice == "a"
+
+    # bypass still triggers when the single-pass size itself exceeds the budget
+    bypass = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_tokens - 1)
+    response = bypass.decide(request)
+
+    assert len(fast.calls) == 1
+    assert len(heavy.calls) == 1
+    assert response.usage.escalated_questions == ["q1"]
+    assert response.usage.fast_latency_ms == 0.0
+
+
+def _fallback_char_estimate(request: SystemOneRequest) -> int:
+    parts = [render_state(request.state)]
+    for question in request.questions.values():
+        question_text, option_texts, _option_keys, _score_values = render_question(question)
+        parts.append(question_text)
+        parts.extend(option_texts)
+    return len("\n".join(parts)) // 4
+
+
+def test_cascade_fallback_estimate_ignores_repeat_mode():
+    answers = {"q1": _choice_answer({"a": 0.95, "b": 0.05})}
+    fast = StubEngine(answers, latency_ms=1.0)
+    heavy = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})}, latency_ms=2.5)
+
+    once_request = _single_question_request(repeat_mode="never")
+    repeated_request = _single_question_request(repeat_mode="always")
+    budget = _fallback_char_estimate(once_request)
+    assert budget >= 1
+
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=budget)
+
+    engine.decide(once_request)
+    assert len(fast.calls) == 1
+    assert heavy.calls == []
+
+    # repeating no longer doubles the fallback estimate into a bypass
+    engine.decide(repeated_request)
+    assert len(fast.calls) == 2
+    assert heavy.calls == []
+
+
+# ---------------------------------------------------------------------------
+# min_margin top-2 escalation
+# ---------------------------------------------------------------------------
+
+
+def test_top2_margin_helper_math():
+    assert CascadeDecisionEngine._top2_margin({"a": 0.90, "b": 0.10}) == pytest.approx(0.80)
+    assert CascadeDecisionEngine._top2_margin({"a": 0.90, "b": 0.04, "c": 0.03, "d": 0.03}) == pytest.approx(0.86)
+    assert CascadeDecisionEngine._top2_margin({"a": 0.5, "b": 0.5}) == pytest.approx(0.0)
+    assert CascadeDecisionEngine._top2_margin({"a": 1.0}) == 1.0
+    assert CascadeDecisionEngine._top2_margin({}) == 1.0
+
+
+def test_min_margin_escalates_close_top2_even_above_threshold():
+    fast = StubEngine(
+        {
+            "noul": _noul_answer(0.90),
+            "pick": _choice_answer({"a": 0.90, "b": 0.04, "c": 0.03, "d": 0.03}),
+        },
+        latency_ms=1.0,
+    )
+    heavy = StubEngine({"noul": _noul_answer(0.99)}, latency_ms=2.5)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.85, min_margin=0.85)
+
+    request = SystemOneRequest(
+        model="sav-test",
+        state={"text": "ctx"},
+        questions={
+            "noul": NoulQuestion(),
+            "pick": ChoiceQuestion(criteria={"a": "A", "b": "B", "c": "C", "d": "D"}),
+        },
+        layout="header",
+        repeat_mode="never",
+    )
+    response = engine.decide(request)
+
+    # noul: top 0.90 >= 0.85 but margin 0.80 < 0.85 -> escalate
+    # pick: top 0.90 >= 0.85 and margin 0.86 >= 0.85 -> keep the fast answer
+    assert len(heavy.calls) == 1
+    assert list(heavy.calls[0].questions) == ["noul"]
+    assert response.usage.escalated_questions == ["noul"]
+    assert response.answers["noul"].noul == pytest.approx(0.99)
+    assert response.answers["pick"].choice == "a"
+    assert response.answers["pick"].confidence == pytest.approx(0.90)
+
+
+def test_per_request_escalation_min_margin_overrides_engine_margin():
+    answers = {"q1": _choice_answer({"a": 0.90, "b": 0.10})}
+    fast = StubEngine(answers)
+    heavy = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})})
+
+    # engine margin unset, per-request margin 0.85 -> escalate (margin 0.80)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.85)
+    response = engine.decide(_single_question_request(escalation_min_margin=0.85))
+    assert response.usage.escalated_questions == ["q1"]
+    assert len(heavy.calls) == 1
+
+    # engine margin 0.85, per-request margin 0.0 disables margin escalation
+    fast2 = StubEngine(answers)
+    heavy2 = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})})
+    engine2 = CascadeDecisionEngine(fast2, heavy2, threshold=0.85, min_margin=0.85)
+    response = engine2.decide(_single_question_request(escalation_min_margin=0.0))
+    assert response.usage.escalated_questions == []
+    assert heavy2.calls == []
+
+
+def test_cascade_min_margin_validation():
+    fast = StubEngine({})
+    heavy = StubEngine({})
+    for invalid in (1.5, -0.1):
+        with pytest.raises(ValueError, match="min_margin"):
+            CascadeDecisionEngine(fast, heavy, min_margin=invalid)
+
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, min_margin=0.85)
+    assert engine.min_margin == pytest.approx(0.85)
+
+
+def test_escalation_min_margin_schema_bounds():
+    with pytest.raises(ValidationError):
+        _single_question_request(escalation_min_margin=1.5)
+    with pytest.raises(ValidationError):
+        _single_question_request(escalation_min_margin=-0.1)
+
+
+# ---------------------------------------------------------------------------
+# fail-closed probability validation
+# ---------------------------------------------------------------------------
+
+
+def test_nan_and_infinite_probabilities_escalate_to_heavy_engine():
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        fast = StubEngine(
+            {
+                "q1": ChoiceAnswer(
+                    choice="a",
+                    probabilities={"a": bad_value, "b": 0.5},
+                    confidence=0.5,
+                )
+            }
+        )
+        heavy = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})})
+        engine = CascadeDecisionEngine(fast, heavy, threshold=0.8)
+
+        response = engine.decide(_single_question_request())
+
+        assert response.usage.escalated_questions == ["q1"]
+        assert len(heavy.calls) == 1
+        assert response.answers["q1"].choice == "b"
+
+
+def test_empty_probabilities_escalate_to_heavy_engine_instead_of_crashing():
+    fast = StubEngine({"q1": ChoiceAnswer(choice="a", probabilities={}, confidence=0.0)})
+    heavy = StubEngine({"q1": _choice_answer({"b": 0.99, "a": 0.01})})
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8)
+
+    response = engine.decide(_single_question_request())
+
+    assert response.usage.escalated_questions == ["q1"]
+    assert len(heavy.calls) == 1
+    assert response.answers["q1"].choice == "b"

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
+
 from ..layout import render_question, render_state
 from ..schema import SystemOneRequest, SystemOneResponse, UsageInfo
 
@@ -26,18 +29,42 @@ class CascadeDecisionEngine:
         *,
         threshold: float = 0.80,
         max_fast_tokens: int | None = None,
+        min_margin: float | None = None,
         model_name: str = "sav-cascade",
     ):
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"cascade threshold must be in [0.0, 1.0], got {threshold!r}")
         if max_fast_tokens is not None and max_fast_tokens < 1:
             raise ValueError(f"max_fast_tokens must be greater than or equal to 1, got {max_fast_tokens!r}")
+        if min_margin is not None:
+            if not 0.0 <= min_margin <= 1.0:
+                raise ValueError(f"cascade min_margin must be in [0.0, 1.0], got {min_margin!r}")
+            min_margin = float(min_margin)
         self.fast_engine = fast_engine
         self.heavy_engine = heavy_engine
         self.threshold = float(threshold)
         self.max_fast_tokens = max_fast_tokens
+        self.min_margin = min_margin
         self.model_name_or_path = model_name
         self.attention_mode = getattr(fast_engine, "attention_mode", "causal")
+
+    @staticmethod
+    def _top2_margin(probs: Mapping[str, float]) -> float:
+        """Gap between the two strongest answer probabilities (1.0 when fewer than two)."""
+        ordered = sorted((float(value) for value in probs.values()), reverse=True)
+        if len(ordered) < 2:
+            return 1.0
+        return ordered[0] - ordered[1]
+
+    def _should_escalate(self, probs: Mapping[str, float], eff_threshold: float, eff_min_margin: float | None) -> bool:
+        if not probs:
+            return True
+        values = [float(value) for value in probs.values()]
+        if any(not math.isfinite(value) for value in values):
+            return True
+        if max(values) < eff_threshold:
+            return True
+        return eff_min_margin is not None and self._top2_margin(probs) < eff_min_margin
 
     def decide(self, request: SystemOneRequest) -> SystemOneResponse:
         eff_threshold = (
@@ -45,12 +72,19 @@ class CascadeDecisionEngine:
             if request.escalation_threshold is not None
             else self.threshold
         )
+        eff_min_margin = (
+            request.escalation_min_margin
+            if request.escalation_min_margin is not None
+            else self.min_margin
+        )
 
         if self.max_fast_tokens is not None:
             layout = getattr(self.fast_engine, "layout", None)
             if layout is not None:
-                rows, _ = layout.compile_request(request)
-                est_tokens = max(len(row.input_ids) for row in rows)
+                _rows, meta = layout.compile_request(request)
+                # Compare the single-pass request size; the old per-row max
+                # silently doubled the estimate whenever the layout repeated.
+                est_tokens = int(meta["request_once_tokens"])
             else:
                 rendered_parts = [render_state(request.state)]
                 for question in request.questions.values():
@@ -58,8 +92,6 @@ class CascadeDecisionEngine:
                     rendered_parts.append(question_text)
                     rendered_parts.extend(option_texts)
                 est_tokens = len("\n".join(rendered_parts)) // 4
-                if request.repeat_mode == "always":
-                    est_tokens *= 2
 
             if est_tokens > self.max_fast_tokens:
                 heavy_resp = self.heavy_engine.decide(request)
@@ -77,7 +109,7 @@ class CascadeDecisionEngine:
         uncertain_qids = [
             qid
             for qid, ans in fast_resp.answers.items()
-            if max(ans.probabilities.values()) < eff_threshold
+            if self._should_escalate(ans.probabilities, eff_threshold, eff_min_margin)
         ]
 
         if not uncertain_qids:
@@ -110,6 +142,7 @@ class CascadeDecisionEngine:
             input_tokens=fast_resp.usage.input_tokens + heavy_resp.usage.input_tokens,
             questions=len(request.questions),
             repeated=fast_resp.usage.repeated or heavy_resp.usage.repeated,
+            question_echo=fast_resp.usage.question_echo or heavy_resp.usage.question_echo,
             latency_ms=fast_resp.usage.latency_ms + heavy_resp.usage.latency_ms,
             attention_mode=self.attention_mode,
             escalated_questions=list(uncertain_qids),

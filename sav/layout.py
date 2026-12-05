@@ -23,6 +23,7 @@ MAX_OPTIONS = 255
 ANNOTATE_MIN = 8
 NOUL_WITHOUT_INSTRUCTIONS = "Which answer fits the context?"
 READ_AGAIN = "\n\nRead the same input again before answering:\n"
+QUESTION_ECHO_HEAD = "\n\nRe-read the question and options before answering:"
 QUESTIONS_HEAD = "Questions that will be asked about the context:\n"
 QUESTIONS_ITEM = "- "
 SENTINEL = "@@SAV_USER_CONTENT@@"
@@ -122,10 +123,17 @@ def encode_text(tokenizer: Any, text: str) -> list[int]:
 class DecisionLayout:
     """Compile API requests into token-id rows ending at ``Answer: (``."""
 
-    def __init__(self, tokenizer: Any, max_row_tokens: int = 32768, twice_max_tokens: int = 2048):
+    def __init__(
+        self,
+        tokenizer: Any,
+        max_row_tokens: int = 32768,
+        twice_max_tokens: int = 2048,
+        echo_long_questions: bool = False,
+    ):
         self.tokenizer = tokenizer
         self.max_row_tokens = max_row_tokens
         self.twice_max_tokens = twice_max_tokens
+        self.echo_long_questions = echo_long_questions
         self.head_text, self.tail_text = self._build_chat_wrapper()
         self.head = self._enc(self.head_text)
         self.tail = self._enc(self.tail_text)
@@ -276,15 +284,33 @@ class DecisionLayout:
             else:
                 twice_ids = built_twice
 
+        echo_requested = not repeated and (
+            req.repeat_mode == "echo" or (req.repeat_mode == "auto" and self.echo_long_questions)
+        )
+        echo_header_ids = self._enc(QUESTION_ECHO_HEAD) if echo_requested else []
+        tail_len = len(self.tail) + len(self.answer)
+
         rows: list[CompiledRow] = []
+        echoed_rows = 0
         for piece, row_twice_ids in zip(pieces, twice_ids, strict=True):
             question_id, kind, option_keys, score_values, once_ids = piece[:5]
-            input_ids = list(context_ids) + (row_twice_ids if repeated and row_twice_ids is not None else once_ids)
+            echoed = False
+            if repeated and row_twice_ids is not None:
+                input_ids = list(context_ids) + row_twice_ids
+            else:
+                input_ids = list(context_ids) + once_ids
+                if echo_requested:
+                    body_ids = once_ids[:-tail_len]
+                    echo_ids = list(context_ids) + body_ids + echo_header_ids + once_ids
+                    if req.repeat_mode == "echo" or len(echo_ids) <= self.max_row_tokens:
+                        input_ids = echo_ids
+                        echoed = True
             if len(input_ids) > self.max_row_tokens:
                 raise ValueError(
                     f"compiled row for question {question_id!r} has {len(input_ids)} tokens, "
                     f"exceeding max_row_tokens={self.max_row_tokens}"
                 )
+            echoed_rows += int(echoed)
             rows.append(
                 CompiledRow(
                     question_id=question_id,
@@ -303,5 +329,7 @@ class DecisionLayout:
             "request_once_tokens": once_tokens,
             "repeated": repeated,
             "repeated_rows": sum(1 for row in rows if row.repeated),
+            "question_echo": echoed_rows > 0,
+            "echoed_rows": echoed_rows,
         }
         return rows, meta

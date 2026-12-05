@@ -140,9 +140,10 @@ class SystemOneRequest(BaseModel):
     state: Any
     questions: dict[str, QuestionSpec]
     layout: Literal["header", "decider"] = "header"
-    repeat_mode: Literal["auto", "never", "always"] = "auto"
+    repeat_mode: Literal["auto", "never", "always", "echo"] = "auto"
     temperature: float | None = None
     escalation_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    escalation_min_margin: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("questions")
     @classmethod
@@ -206,6 +207,7 @@ class UsageInfo(BaseModel):
     input_tokens: int = Field(ge=0)
     questions: int = Field(ge=0)
     repeated: bool
+    question_echo: bool = False
     latency_ms: float = Field(ge=0.0)
     attention_mode: str
     escalated_questions: list[str] | None = None

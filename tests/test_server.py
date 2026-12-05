@@ -1,5 +1,7 @@
 import inspect
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import ClassVar
@@ -169,66 +171,72 @@ def test_cascade_max_fast_tokens_constructor_validation():
             CascadeDecisionEngine(fast, heavy, max_fast_tokens=invalid)
 
 
-def test_cascade_layout_repeat_always_bypasses_when_repeated_row_exceeds_limit():
+def test_cascade_max_fast_tokens_uses_once_tokens_not_doubled_repeat():
     fast = LayoutCountingEngine(latency_ms=1.0)
     heavy = CountingCascadeEngine(latency_ms=2.5)
-    once_rows, _ = fast.layout.compile_request(cascade_repeat_request("tiny context", "never"))
-    once_max = max(len(row.input_ids) for row in once_rows)
-    twice_rows, _ = fast.layout.compile_request(cascade_repeat_request("tiny context", "always"))
-    twice_max = max(len(row.input_ids) for row in twice_rows)
-    assert once_max < twice_max
+    always_request = cascade_repeat_request("tiny context", "always")
+    _once_rows, once_meta = fast.layout.compile_request(cascade_repeat_request("tiny context", "never"))
+    once_tokens = once_meta["request_once_tokens"]
+    repeated_rows, _ = fast.layout.compile_request(always_request)
+    assert max(len(row.input_ids) for row in repeated_rows) > once_tokens
 
-    # the budget admits the single-pass row but not the repeated row
-    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_max)
+    # the repeated rows exceed the budget, but the once-token estimate fits,
+    # so the fast engine serves the repeated request
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_tokens)
 
-    response = engine.decide(cascade_repeat_request("tiny context", "always"))
+    response = engine.decide(always_request)
 
-    assert fast.calls == 0
+    assert fast.calls == 1
+    assert heavy.calls == 0
+    assert response.usage.escalated_questions == []
+    assert response.usage.fast_latency_ms == pytest.approx(1.0)
+
+    # bypass still triggers when the single-pass size itself exceeds the budget
+    bypass = CascadeDecisionEngine(fast, heavy, threshold=0.8, max_fast_tokens=once_tokens - 1)
+
+    response = bypass.decide(always_request)
+
+    assert fast.calls == 1
     assert heavy.calls == 1
     assert response.usage.escalated_questions == ["correct"]
     assert response.usage.fast_latency_ms == 0.0
     assert response.usage.heavy_latency_ms == pytest.approx(2.5)
 
 
-def test_cascade_layout_repeat_auto_bypasses_only_when_twice_max_tokens_repeats():
+def test_cascade_max_fast_tokens_auto_repeat_measured_by_once_tokens():
     repeating = LayoutCountingEngine(twice_max_tokens=2048, latency_ms=1.0)
     repeating_heavy = CountingCascadeEngine(latency_ms=2.5)
-    once_rows, _ = repeating.layout.compile_request(cascade_repeat_request("tiny context", "never"))
-    once_max = max(len(row.input_ids) for row in once_rows)
-    auto_rows, auto_meta = repeating.layout.compile_request(
-        cascade_repeat_request("tiny context", "auto")
-    )
+    auto_request = cascade_repeat_request("tiny context", "auto")
+    auto_rows, auto_meta = repeating.layout.compile_request(auto_request)
     assert auto_meta["repeated"] is True
-    auto_max = max(len(row.input_ids) for row in auto_rows)
-    assert auto_max > once_max
+    _once_rows, once_meta = repeating.layout.compile_request(cascade_repeat_request("tiny context", "never"))
+    once_tokens = once_meta["request_once_tokens"]
+    assert max(len(row.input_ids) for row in auto_rows) > once_tokens
 
+    # the auto-repeated rows exceed the budget, but the once-token estimate fits
     engine = CascadeDecisionEngine(
-        repeating, repeating_heavy, threshold=0.8, max_fast_tokens=once_max
+        repeating, repeating_heavy, threshold=0.8, max_fast_tokens=once_tokens
     )
 
-    response = engine.decide(cascade_repeat_request("tiny context", "auto"))
+    response = engine.decide(auto_request)
 
-    assert repeating.calls == 0
-    assert repeating_heavy.calls == 1
-    assert response.usage.escalated_questions == ["correct"]
-    assert response.usage.fast_latency_ms == 0.0
-
-    # a tight twice_max_tokens keeps the auto request single-pass, so the
-    # repeated-row budget is never exceeded and the fast engine answers
-    tight = LayoutCountingEngine(twice_max_tokens=1, latency_ms=1.0)
-    tight_heavy = CountingCascadeEngine(latency_ms=2.5)
-    tight_rows, tight_meta = tight.layout.compile_request(cascade_repeat_request("tiny context", "auto"))
-    assert tight_meta["repeated"] is False
-    assert max(len(row.input_ids) for row in tight_rows) == once_max
-
-    engine = CascadeDecisionEngine(tight, tight_heavy, threshold=0.8, max_fast_tokens=once_max)
-
-    response = engine.decide(cascade_repeat_request("tiny context", "auto"))
-
-    assert tight.calls == 1
-    assert tight_heavy.calls == 0
+    assert repeating.calls == 1
+    assert repeating_heavy.calls == 0
     assert response.usage.escalated_questions == []
     assert response.usage.fast_latency_ms == pytest.approx(1.0)
+
+    # a single-pass request that itself exceeds the budget still bypasses
+    tight_heavy = CountingCascadeEngine(latency_ms=2.5)
+    bypass = CascadeDecisionEngine(
+        repeating, tight_heavy, threshold=0.8, max_fast_tokens=once_tokens - 1
+    )
+
+    response = bypass.decide(cascade_repeat_request("tiny context", "never"))
+
+    assert repeating.calls == 1
+    assert tight_heavy.calls == 1
+    assert response.usage.escalated_questions == ["correct"]
+    assert response.usage.fast_latency_ms == 0.0
 
 
 def test_cascade_fallback_multi_question_long_text_bypasses_with_tiny_state():
@@ -270,7 +278,7 @@ def test_cascade_fallback_multi_question_long_text_bypasses_with_tiny_state():
     assert response.usage.heavy_latency_ms == pytest.approx(2.5)
 
 
-def test_cascade_fallback_repeat_always_doubles_estimate_into_bypass():
+def test_cascade_fallback_estimate_ignores_repeat_always():
     fast = CountingCascadeEngine(latency_ms=1.0)
     heavy = CountingCascadeEngine(latency_ms=2.5)
     once_request = cascade_repeat_request("x" * 32, "never")
@@ -284,14 +292,14 @@ def test_cascade_fallback_repeat_always_doubles_estimate_into_bypass():
     assert fast.calls == 1
     assert heavy.calls == 0
 
-    # repeating the same request doubles the fallback estimate past the budget
+    # repeating the same request no longer doubles the fallback estimate
+    # into a bypass; the fast engine still serves it
     response = engine.decide(cascade_repeat_request("x" * 32, "always"))
 
-    assert fast.calls == 1
-    assert heavy.calls == 1
-    assert response.usage.escalated_questions == ["correct"]
-    assert response.usage.fast_latency_ms == 0.0
-    assert response.usage.heavy_latency_ms == pytest.approx(2.5)
+    assert fast.calls == 2
+    assert heavy.calls == 0
+    assert response.usage.escalated_questions == []
+    assert response.usage.fast_latency_ms == pytest.approx(1.0)
 
 
 def test_systemone_returns_all_answer_types():
@@ -1048,3 +1056,326 @@ def test_server_torch_device_auto_on_cpu_rejects_load_in_4bit(monkeypatch, capsy
         server_main(["--backend", "torch", "--device", "auto", "--load-in-4bit"])
     assert exc_info.value.code == 2
     assert "--load-in-4bit" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# --echo-long-questions and --cascade-min-margin wiring
+# ---------------------------------------------------------------------------
+
+
+def test_server_passes_echo_long_questions_to_llamacpp_backend(monkeypatch):
+    import uvicorn
+
+    import sav.engine.llamacpp_engine as llamacpp_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+
+    FakeCliEngine.instances = []
+    server_main(["--backend", "llamacpp"])
+    assert FakeCliEngine.instances[0].kwargs["echo_long_questions"] is False
+
+    FakeCliEngine.instances = []
+    server_main(["--backend", "llamacpp", "--echo-long-questions"])
+    assert FakeCliEngine.instances[0].kwargs["echo_long_questions"] is True
+    assert FakeCliEngine.instances[0].closed
+
+
+def test_server_passes_echo_long_questions_to_openai_backend(monkeypatch):
+    import uvicorn
+
+    import sav.engine.openai_engine as openai_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(openai_module, "OpenAIDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(["--backend", "openai", "--echo-long-questions"])
+
+    engine = FakeCliEngine.instances[0]
+    assert engine.kwargs["echo_long_questions"] is True
+
+
+def test_server_mock_backend_echo_flag_reaches_engine(monkeypatch):
+    import uvicorn
+
+    import sav.server as server_module
+
+    captured = {}
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server_module, "create_app", lambda engine: captured.update(engine=engine))
+
+    server_main(["--backend", "mock", "--echo-long-questions"])
+
+    assert captured["engine"].echo_long_questions is True
+
+    captured.clear()
+    server_main(["--backend", "mock"])
+    assert captured["engine"].echo_long_questions is False
+
+
+def test_server_passes_echo_and_min_margin_to_cascade_engines(monkeypatch):
+    import uvicorn
+
+    import sav.engine.cascade_engine as cascade_module
+    import sav.engine.llamacpp_engine as llamacpp_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+    monkeypatch.setattr(cascade_module, "CascadeDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(
+        [
+            "--backend",
+            "cascade",
+            "--echo-long-questions",
+            "--cascade-min-margin",
+            "0.85",
+        ]
+    )
+
+    fast_engine, heavy_engine, cascade_engine = FakeCliEngine.instances
+    assert fast_engine.kwargs["echo_long_questions"] is True
+    assert heavy_engine.kwargs["echo_long_questions"] is True
+    assert cascade_engine.kwargs["min_margin"] == pytest.approx(0.85)
+    assert cascade_engine.kwargs["threshold"] == pytest.approx(0.80)
+
+
+def test_server_cascade_min_margin_defaults_to_none(monkeypatch):
+    import uvicorn
+
+    import sav.engine.cascade_engine as cascade_module
+    import sav.engine.llamacpp_engine as llamacpp_module
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(llamacpp_module, "LlamaCppDecisionEngine", FakeCliEngine)
+    monkeypatch.setattr(cascade_module, "CascadeDecisionEngine", FakeCliEngine)
+    FakeCliEngine.instances = []
+
+    server_main(["--backend", "cascade"])
+
+    cascade_engine = FakeCliEngine.instances[-1]
+    assert cascade_engine.kwargs["min_margin"] is None
+
+
+def test_server_rejects_invalid_cascade_min_margin(capsys):
+    invalid_argv = [
+        ["--cascade-min-margin", "-0.5"],
+        ["--cascade-min-margin", "1.5"],
+        ["--cascade-min-margin", "nan"],
+    ]
+    for argv in invalid_argv:
+        with pytest.raises(SystemExit) as exc_info:
+            server_main(argv)
+        assert exc_info.value.code == 2
+
+    error_output = capsys.readouterr().err
+    assert "--cascade-min-margin" in error_output
+
+
+def test_health_reports_echo_long_questions_when_enabled():
+    engine = MockDecisionEngine(echo_long_questions=True)
+    client = TestClient(create_app(engine))
+
+    body = client.get("/health").json()
+
+    assert body["backend"] == "mock"
+    assert body["echo_long_questions"] is True
+
+
+def test_health_omits_echo_long_questions_by_default():
+    client = client_with_engine()
+    assert "echo_long_questions" not in client.get("/health").json()
+
+
+def test_health_reports_cascade_min_margin_when_set():
+    fast = PositionBiasDecisionEngine()
+    heavy = PositionBiasDecisionEngine(echo_long_questions=True)
+    engine = CascadeDecisionEngine(fast, heavy, threshold=0.8, min_margin=0.85)
+    client = TestClient(create_app(engine))
+
+    body = client.get("/health").json()
+
+    assert body["backend"] == "cascade"
+    assert body["cascade_min_margin"] == pytest.approx(0.85)
+    assert body["echo_long_questions"] is True
+
+    engine_no_margin = CascadeDecisionEngine(
+        PositionBiasDecisionEngine(), PositionBiasDecisionEngine(), threshold=0.8
+    )
+    body = TestClient(create_app(engine_no_margin)).get("/health").json()
+    assert "cascade_min_margin" not in body
+
+
+def test_usage_reports_question_echo_from_engine():
+    client = client_with_engine(MockDecisionEngine(echo_long_questions=True))
+
+    payload = valid_payload()
+    payload["repeat_mode"] = "never"
+    body = client.post("/v1/systemone", json=payload).json()
+    assert body["usage"]["question_echo"] is False
+
+    payload["repeat_mode"] = "echo"
+    body = client.post("/v1/systemone", json=payload).json()
+    assert body["usage"]["question_echo"] is True
+
+
+# ---------------------------------------------------------------------------
+# serve scripts: ECHO_LONG_QUESTIONS / CASCADE_MIN_MARGIN env wiring
+# ---------------------------------------------------------------------------
+
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+BLOCK_ARRAYS = {"echo-questions": "ECHO_SERVE_ARGS", "cascade-min-margin": "CASCADE_MARGIN_ARGS"}
+
+
+def extract_script_block(script_name: str, block_id: str) -> str:
+    text = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+    start = text.index(f"# --- {block_id} begin")
+    end = text.index(f"# --- {block_id} end")
+    return text[start:end]
+
+
+def run_script_block(script_name: str, block_id: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    array = BLOCK_ARRAYS[block_id]
+    block = extract_script_block(script_name, block_id)
+    probe = (
+        "set -euo pipefail\n"
+        + block
+        + '\necho "count=${#'
+        + array
+        + '[@]}"\n'
+        + "if [[ ${#"
+        + array
+        + "[@]} -gt 0 ]]; then printf \"%s\\n\" \"${"
+        + array
+        + '[@]}"; fi\n'
+    )
+    full_env = dict(os.environ)
+    full_env.pop("ECHO_LONG_QUESTIONS", None)
+    full_env.pop("CASCADE_MIN_MARGIN", None)
+    full_env.update(env)
+    return subprocess.run(
+        ["bash", "-c", probe],
+        capture_output=True,
+        check=False,
+        text=True,
+        env=full_env,
+    )
+
+
+def test_serve_scripts_echo_questions_env_wiring():
+    for script_name in ("serve_gguf.sh", "serve_cascade.sh"):
+        text = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+        assert 'SAV_SERVE_ARGS+=("${ECHO_SERVE_ARGS[@]}")' in text
+
+        defaulted = run_script_block(script_name, "echo-questions", {})
+        assert defaulted.returncode == 0
+        assert defaulted.stdout == "count=1\n--echo-long-questions\n"
+
+        disabled = run_script_block(script_name, "echo-questions", {"ECHO_LONG_QUESTIONS": "0"})
+        assert disabled.returncode == 0
+        assert disabled.stdout == "count=0\n"
+
+        invalid = run_script_block(script_name, "echo-questions", {"ECHO_LONG_QUESTIONS": "2"})
+        assert invalid.returncode != 0
+        assert "ECHO_LONG_QUESTIONS must be 0 or 1" in invalid.stderr
+
+
+def test_serve_cascade_cascade_min_margin_env_wiring():
+    text = (SCRIPTS_DIR / "serve_cascade.sh").read_text(encoding="utf-8")
+    assert 'SAV_SERVE_ARGS+=("${CASCADE_MARGIN_ARGS[@]}")' in text
+
+    unset = run_script_block("serve_cascade.sh", "cascade-min-margin", {})
+    assert unset.returncode == 0
+    assert unset.stdout == "count=0\n"
+
+    enabled = run_script_block(
+        "serve_cascade.sh", "cascade-min-margin", {"CASCADE_MIN_MARGIN": "0.85"}
+    )
+    assert enabled.returncode == 0
+    assert enabled.stdout == "count=2\n--cascade-min-margin\n0.85\n"
+
+    for bad in ("1.5", "-0.1", "0.85.5"):
+        invalid = run_script_block("serve_cascade.sh", "cascade-min-margin", {"CASCADE_MIN_MARGIN": bad})
+        assert invalid.returncode != 0
+        assert "CASCADE_MIN_MARGIN must be in [0.0, 1.0]" in invalid.stderr
+
+
+# ---------------------------------------------------------------------------
+# serve_cascade.sh SAV_PROFILE presets (threshold, margin, budgets)
+# ---------------------------------------------------------------------------
+
+
+def run_sav_profile_block(env: dict[str, str]) -> dict[str, str]:
+    text = (SCRIPTS_DIR / "serve_cascade.sh").read_text(encoding="utf-8")
+    start = text.index("# --- sav-profile begin")
+    end = text.index("# --- sav-profile end")
+    block = text[start:end]
+    probe = (
+        "set -euo pipefail\n"
+        + block
+        + '\nprintf "CASCADE_THRESHOLD=%s\\nCASCADE_MIN_MARGIN=%s\\nCASCADE_MAX_FAST_TOKENS=%s\\nTWICE_MAX_TOKENS=%s\\n" '
+        '"${CASCADE_THRESHOLD:-}" "${CASCADE_MIN_MARGIN:-}" "${CASCADE_MAX_FAST_TOKENS:-}" "${TWICE_MAX_TOKENS:-}"\n'
+    )
+    full_env = dict(os.environ)
+    for key in (
+        "SAV_PROFILE",
+        "CASCADE_THRESHOLD",
+        "CASCADE_MIN_MARGIN",
+        "CASCADE_MAX_FAST_TOKENS",
+        "TWICE_MAX_TOKENS",
+    ):
+        full_env.pop(key, None)
+    full_env.update(env)
+    result = subprocess.run(
+        ["bash", "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=full_env,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.strip().splitlines())
+
+
+def test_sav_profile_presets_balanced_fast_accurate():
+    assert run_sav_profile_block({"SAV_PROFILE": "balanced"}) == {
+        "CASCADE_THRESHOLD": "0.92",
+        "CASCADE_MIN_MARGIN": "0.85",
+        "CASCADE_MAX_FAST_TOKENS": "256",
+        "TWICE_MAX_TOKENS": "1536",
+    }
+    assert run_sav_profile_block({"SAV_PROFILE": "fast"}) == {
+        "CASCADE_THRESHOLD": "0.85",
+        "CASCADE_MIN_MARGIN": "0.75",
+        "CASCADE_MAX_FAST_TOKENS": "384",
+        "TWICE_MAX_TOKENS": "1536",
+    }
+    assert run_sav_profile_block({"SAV_PROFILE": "accurate"}) == {
+        "CASCADE_THRESHOLD": "0.80",
+        "CASCADE_MIN_MARGIN": "",
+        "CASCADE_MAX_FAST_TOKENS": "",
+        "TWICE_MAX_TOKENS": "6000",
+    }
+    assert run_sav_profile_block({}) == {
+        "CASCADE_THRESHOLD": "0.80",
+        "CASCADE_MIN_MARGIN": "",
+        "CASCADE_MAX_FAST_TOKENS": "",
+        "TWICE_MAX_TOKENS": "6000",
+    }
+
+
+def test_sav_profile_explicit_env_vars_beat_preset():
+    assert run_sav_profile_block(
+        {
+            "SAV_PROFILE": "balanced",
+            "CASCADE_MIN_MARGIN": "0.60",
+            "CASCADE_MAX_FAST_TOKENS": "128",
+        }
+    ) == {
+        "CASCADE_THRESHOLD": "0.92",
+        "CASCADE_MIN_MARGIN": "0.60",
+        "CASCADE_MAX_FAST_TOKENS": "128",
+        "TWICE_MAX_TOKENS": "1536",
+    }
