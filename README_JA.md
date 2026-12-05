@@ -12,10 +12,11 @@ System-2 側には `Qwen/Qwen3.5-4B` をベースにした **`Sav-4B v2`** を�
 
 インストール容量について: 軽量な serving / client 構成は `pip install -e .` で済みます（server・SDK・CLI、PyTorch なし）。下記の `pip install -e ".[dev,torch,train]"` は開発・学習用の full extras で、PyTorch / CUDA 系の依存を追加で導入します。既定の dual-model cascade 用 GGUF artifact は合計約 5.2 GB です（`Sav-0.8B v2 Q8_0` 約 775 MiB + `Sav-4B v2 Q8_0` 約 4,397 MiB、tokenizer・較正ファイルを除く）。
 
-> **モデル公開状況に関する注記。** 既定の Hugging Face repo（`sahenjp/Sav-0.8B-v2`、`sahenjp/Sav-4B-v2`）は現時点で匿名ダウンロードできません（認証なしのリクエストは HTTP 401 を返します）。公開アップロードまでの間は、次のいずれかの方法を利用してください。
-> 1. アクセス可能な repo を指定して取得: `./scripts/download_models.sh --repo <your-hf-repo>`（private repo では `HF_TOKEN` を設定）。
-> 2. 同梱の pipeline（`scripts/wise_ft_merge.py` + `scripts/export_gguf.py`）で `Qwen/Qwen3.5` からローカルで GGUF 重みを構築・export する（「再現コマンド」参照）。
-> 3. 重みなしで即座に試すには `--backend mock`、既存の OpenAI 互換サーバーに接続するには `--backend openai` を使用。
+> **モデル公開状況。** 既定の Hugging Face repo は公開済みで、認証なしでダウンロードできます。
+> - [sahenjp/Sav-0.8B-v2](https://huggingface.co/sahenjp/Sav-0.8B-v2) — `Q8_0`・`Q4_K_M` GGUF と tokenizer・較正ファイル。
+> - [sahenjp/Sav-4B-v2](https://huggingface.co/sahenjp/Sav-4B-v2) — `Q8_0`・`Q6_K`・`Q5_K_M`・`Q4_K_M` GGUF と tokenizer・較正ファイル。
+>
+> したがって `scripts/download_models.sh` は `HF_TOKEN` なしでそのまま動作します。`HF_TOKEN` が必要なのは、`--repo-08b` / `--repo-4b <your-hf-repo>` で独自の private / gated repo を指定した場合だけです。既定 cascade の約 5.2 GB の artifact をダウンロードしない場合は、`scripts/wise_ft_merge.py` + `scripts/export_gguf.py` で `Qwen/Qwen3.5` からローカルで GGUF を構築・export する（「再現コマンド」参照）、重みなしで `--backend mock` で即座に試す、あるいは既存の OpenAI 互換サーバーに `--backend openai` で接続する、という代替経路があります。
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[dev,torch,train]"
@@ -130,6 +131,7 @@ controlled timing では、`Sav-0.8B v2 Q8_0` の easy tier P50 は 48.1 ms、`S
 ### 1. 環境構築
 
 ```bash
+git clone https://github.com/sahenjp/sav.git && cd sav
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev,torch,train]"
 ```
@@ -155,7 +157,7 @@ GGUF 変換には `var/llama_cpp_converter` に `convert_hf_to_gguf.py` と `ggu
 ./scripts/download_models.sh --dry-run            # URL と配置先だけを表示
 ```
 
-Hugging Face Hub の `sahenjp/Sav-0.8B-v2`（`--repo-08b`）と `sahenjp/Sav-4B-v2`（`--repo-4b`）から、GGUF（`gguf/<model>-<quant>.gguf`）と tokenizer / `chat_template.jinja` / `calibration.json`（`merged/`）を取得し、`scripts/serve_gguf.sh` と `scripts/serve_cascade.sh` が期待するパスに配置します。なお、これらの既定 repo は現時点で匿名ダウンロードできません（認証なしのリクエストは HTTP 401）。公開アップロードまでは、`--repo-08b` / `--repo-4b <your-hf-repo>` でアクセス可能な repo を指定（private repo では `HF_TOKEN` を設定）するか、`scripts/wise_ft_merge.py` + `scripts/export_gguf.py` で `Qwen/Qwen3.5` からローカルで GGUF を構築・export してください。重みなしでの動作確認には `--backend mock` / `--backend openai` も使えます。`--model` は `0.8b` / `4b` / `cascade`（既定）/ `all` で、`cascade` / `all` は 0.8B と 4B の両方を取得します。`--quant auto` のとき 0.8B は常に `q8_0`、4B は空き VRAM に収まる最大の量子化（`q8_0` -> `q6_k` -> `q5_k_m` -> `q4_k_m`、VRAM 不明時は `q5_k_m`、逼迫時は `q4_k_m`）を選び、cascade / all では fast model 分の VRAM を追加で予約します。環境変数 `SAV_HF_REPO_4B` / `SAV_HF_REPO_08B` / `SAV_HF_BASE` / `HF_TOKEN`（gated repo 用、log には出力しません）/ `SAV_ENV_BIN` も利用できます。
+公開の Hugging Face Hub repo [sahenjp/Sav-0.8B-v2](https://huggingface.co/sahenjp/Sav-0.8B-v2)（`Q8_0`・`Q4_K_M`、`--repo-08b`）と [sahenjp/Sav-4B-v2](https://huggingface.co/sahenjp/Sav-4B-v2)（`Q8_0`・`Q6_K`・`Q5_K_M`・`Q4_K_M`、`--repo-4b`）から、GGUF（`gguf/<model>-<quant>.gguf`）と tokenizer / `chat_template.jinja` / `calibration.json`（`merged/`）を取得し、`scripts/serve_gguf.sh` と `scripts/serve_cascade.sh` が期待するパスに配置します。認証は不要で、`HF_TOKEN` は `--repo-08b` / `--repo-4b <your-hf-repo>` で独自の private / gated repo を指定した場合にのみ必要です（log には出力しません）。重みなしでの動作確認には `--backend mock` / `--backend openai` も使えます。`--model` は `0.8b` / `4b` / `cascade`（既定）/ `all` で、`cascade` / `all` は 0.8B と 4B の両方を取得します。`--quant auto` のとき 0.8B は常に `q8_0`、4B は空き VRAM に収まる最大の量子化（`q8_0` -> `q6_k` -> `q5_k_m` -> `q4_k_m`、VRAM 不明時は `q5_k_m`、逼迫時は `q4_k_m`）を選び、cascade / all では fast model 分の VRAM を追加で予約します。環境変数 `SAV_HF_REPO_4B` / `SAV_HF_REPO_08B` / `SAV_HF_BASE` / `HF_TOKEN`（gated repo 用）/ `SAV_ENV_BIN` も利用できます。
 
 独自に学習・export する場合は `scripts/export_gguf.py` を使って `var/gguf_v2` / `var/gguf_4b_v2` 相当の artifact を生成してください。
 
@@ -770,7 +772,7 @@ SAV_PROFILE=balanced ./scripts/serve_cascade.sh   # Smart Cascade
 
 ## ライセンス・サードパーティ帰属
 
-- 本リポジトリ（Sav）のソースコードは **Apache License 2.0**（`LICENSE`）の下で公開されます。
+- 本リポジトリ（Sav、https://github.com/sahenjp/sav）のソースコードは **Apache License 2.0**（`LICENSE`）の下で公開されます。
 - Base models: `Qwen/Qwen3.5-0.8B`、`Qwen/Qwen3.5-2B`、`Qwen/Qwen3.5-4B` — Apache-2.0（https://huggingface.co/Qwen/Qwen3.5-4B）。
 - Distillation teacher / benchmark reference: `agentscope-ai/Piccolo-4B` — Apache-2.0（https://huggingface.co/agentscope-ai/Piccolo-4B）。
 - 推論 runtime: `ggml-org/llama.cpp` — MIT（https://github.com/ggml-org/llama.cpp）。

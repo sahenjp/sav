@@ -12,12 +12,14 @@ The default System-1 release is **Sav-0.8B v2** (GGUF: `var/gguf_v2/sav-0.8b-v2-
 
 Install footprint: a lightweight serving/client install is `pip install -e .` (server, SDK, CLI, no PyTorch). The full development/training extras below — `pip install -e ".[dev,torch,train]"` — additionally pull PyTorch and CUDA training dependencies. The default dual-model cascade GGUF artifacts total about 5.2 GB on disk (`Sav-0.8B v2 Q8_0` ~775 MiB + `Sav-4B v2 Q8_0` ~4,397 MiB, plus tokenizer and calibration files).
 
-> **Model availability note.** The default Hugging Face repos (`sahenjp/Sav-0.8B-v2`, `sahenjp/Sav-4B-v2`) are not yet publicly downloadable anonymously (unauthenticated requests currently return HTTP 401). Until the public upload lands, use one of these paths:
-> 1. Point the downloader at a repo you can access: `./scripts/download_models.sh --repo <your-hf-repo>` (set `HF_TOKEN` for private repos).
-> 2. Build and export the GGUF weights locally from `Qwen/Qwen3.5` with the included pipeline (`scripts/wise_ft_merge.py` then `scripts/export_gguf.py`), as shown under "Training, Evaluation & Project Layout".
-> 3. Test immediately without any weights via `--backend mock`, or connect an existing OpenAI-compatible server with `--backend openai`.
+> **Model availability.** The default Hugging Face repos are public and downloadable without authentication:
+> - [sahenjp/Sav-0.8B-v2](https://huggingface.co/sahenjp/Sav-0.8B-v2) — `Q8_0` and `Q4_K_M` GGUF plus tokenizer and calibration files.
+> - [sahenjp/Sav-4B-v2](https://huggingface.co/sahenjp/Sav-4B-v2) — `Q8_0`, `Q6_K`, `Q5_K_M`, and `Q4_K_M` GGUF plus tokenizer and calibration files.
+>
+> `scripts/download_models.sh` therefore works out-of-the-box with no `HF_TOKEN`; the token is only needed when you override the defaults with a custom private or gated repo via `--repo-08b` / `--repo-4b <your-hf-repo>`. If you would rather not download the ~5.2 GB default cascade artifacts, you can build and export the GGUF weights locally from `Qwen/Qwen3.5` with the included pipeline (`scripts/wise_ft_merge.py` then `scripts/export_gguf.py`, shown under "Training, Evaluation & Project Layout"), test immediately without any weights via `--backend mock`, or connect an existing OpenAI-compatible server with `--backend openai`.
 
 ```bash
+git clone https://github.com/sahenjp/sav.git && cd sav
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[dev,torch,train]"
 
 ./scripts/setup_llama_server.sh     # 1. installs a matching official llama-server into var/bin
@@ -90,7 +92,7 @@ pip install -e ".[openai]"
 | Sav-4B v2 | Qwen3.5-4B | System-2 heavy model (default) | Q8_0 4,397.0 / Q6_K 3,398.0 / Q5_K_M 3,030.9 / Q4_K_M 2,685.4 MiB |
 | Sav-0.8B v1, Sav-4B v1 | — | legacy releases, kept for comparison | — |
 
-`scripts/download_models.sh` fetches these from the Hugging Face Hub (`sahenjp/Sav-0.8B-v2`, `sahenjp/Sav-4B-v2`) into the paths the serving scripts expect. Note: these default repos are not yet publicly anonymous-downloadable (unauthenticated requests currently return HTTP 401). Until the public upload, either point the script at a repo you can access with `--repo-08b` / `--repo-4b <your-hf-repo>` (plus `HF_TOKEN` for private repos), or build/export the GGUF weights locally from `Qwen/Qwen3.5` via `scripts/wise_ft_merge.py` + `scripts/export_gguf.py`. Options: `--model 0.8b|4b|cascade|all` (default `cascade` = both), `--quant auto|q8_0|q6_k|q5_k_m|q4_k_m` (default `auto`: 0.8B always q8_0; 4B picks the largest that fits free VRAM, falling back to `q5_k_m` when VRAM is unknown), `--repo-4b` / `--repo-08b` / `--revision`, and `--dry-run`. `HF_TOKEN` is sent as a Bearer header for gated repos and never printed. You can also test the API immediately with `--backend mock` or `--backend openai`, which need no local weights.
+`scripts/download_models.sh` fetches these from the public Hugging Face Hub repos — [sahenjp/Sav-0.8B-v2](https://huggingface.co/sahenjp/Sav-0.8B-v2) (`Q8_0`, `Q4_K_M`) and [sahenjp/Sav-4B-v2](https://huggingface.co/sahenjp/Sav-4B-v2) (`Q8_0`, `Q6_K`, `Q5_K_M`, `Q4_K_M`), both including the tokenizer and calibration files — into the paths the serving scripts expect, with no authentication required. `HF_TOKEN` is only needed if you point the script at a custom private or gated repo with `--repo-08b` / `--repo-4b <your-hf-repo>`; you can also build/export the GGUF weights locally from `Qwen/Qwen3.5` via `scripts/wise_ft_merge.py` + `scripts/export_gguf.py`. Options: `--model 0.8b|4b|cascade|all` (default `cascade` = both), `--quant auto|q8_0|q6_k|q5_k_m|q4_k_m` (default `auto`: 0.8B always q8_0; 4B picks the largest that fits free VRAM, falling back to `q5_k_m` when VRAM is unknown), `--repo-4b` / `--repo-08b` / `--revision`, and `--dry-run`. `HF_TOKEN` is sent as a Bearer header for gated repos and never printed. You can also test the API immediately with `--backend mock` or `--backend openai`, which need no local weights.
 
 ## Hardware Requirements
 
@@ -250,7 +252,7 @@ Full training history, pipelines, and ablations (Sav-0.8B v2, Sav-2B, Sav-4B v1/
 
 ## License & Acknowledgments
 
-- Sav source code: **Apache License 2.0** (see `LICENSE`).
+- Sav source code (https://github.com/sahenjp/sav): **Apache License 2.0** (see `LICENSE`).
 - Base models: `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `Qwen/Qwen3.5-4B` — Apache-2.0 (https://huggingface.co/Qwen/Qwen3.5-4B).
 - Distillation teacher / benchmark reference: `agentscope-ai/Piccolo-4B` — Apache-2.0 (https://huggingface.co/agentscope-ai/Piccolo-4B).
 - Inference runtime: `ggml-org/llama.cpp` — MIT (https://github.com/ggml-org/llama.cpp).
