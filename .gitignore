@@ -19,3 +19,5 @@ data/processed_*/
 *.bin
 .env
 server.pid
+web/node_modules/
+web/dist/

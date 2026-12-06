@@ -181,15 +181,18 @@ def test_cli_malformed_responses_exit_1(monkeypatch, response_json: Any) -> None
 
 
 def test_playground_contains_required_features() -> None:
+    assert "<title>Sav-0.8B Local Playground</title>" in PLAYGROUND_HTML
     assert "日本語プロンプトインジェクション検知" in PLAYGROUND_HTML
     assert "危険シェルコマンド承認審査" in PLAYGROUND_HTML
     assert "日本語医療相談 vs NSFW 境界" in PLAYGROUND_HTML
     assert "日本語複合サポート問い合わせルーティング" in PLAYGROUND_HTML
     assert "長文規約の例外判定" in PLAYGROUND_HTML
-    assert "class=\"fill" in PLAYGROUND_HTML
+    assert "animate-bar-in" in PLAYGROUND_HTML
     assert "Escalated" in PLAYGROUND_HTML
     assert "escalated_questions" in PLAYGROUND_HTML
     assert "Batch JSONL" in PLAYGROUND_HTML
     assert "/v1/systemone" in PLAYGROUND_HTML
-    assert "http://" not in PLAYGROUND_HTML
-    assert "https://" not in PLAYGROUND_HTML
+    assert "window.location.origin" in PLAYGROUND_HTML
+    assert "https://github.com/sahenjp/sav" in PLAYGROUND_HTML
+    assert "https://huggingface.co/sahenjp/Sav-4B" in PLAYGROUND_HTML
+    assert "fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;600&display=swap" in PLAYGROUND_HTML

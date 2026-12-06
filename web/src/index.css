@@ -1,0 +1,95 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 60 9% 98%;
+    --foreground: 0 0% 7%;
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 7%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 0 0% 7%;
+    --primary: 0 0% 7%;
+    --primary-foreground: 60 9% 98%;
+    --secondary: 30 6% 94%;
+    --secondary-foreground: 0 0% 12%;
+    --muted: 30 6% 94%;
+    --muted-foreground: 25 5% 45%;
+    --accent: 30 6% 94%;
+    --accent-foreground: 0 0% 9%;
+    --destructive: 0 72% 45%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 30 8% 90%;
+    --input: 30 8% 88%;
+    --ring: 0 0% 7%;
+    --radius: 0.625rem;
+  }
+
+  .dark {
+    --background: 0 0% 5%;
+    --foreground: 60 9% 98%;
+    --card: 0 0% 8%;
+    --card-foreground: 60 9% 98%;
+    --popover: 0 0% 8%;
+    --popover-foreground: 60 9% 98%;
+    --primary: 60 9% 98%;
+    --primary-foreground: 0 0% 7%;
+    --secondary: 0 0% 13%;
+    --secondary-foreground: 60 9% 96%;
+    --muted: 0 0% 13%;
+    --muted-foreground: 30 5% 65%;
+    --accent: 0 0% 14%;
+    --accent-foreground: 60 9% 96%;
+    --destructive: 0 62% 52%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 17%;
+    --input: 0 0% 22%;
+    --ring: 60 9% 92%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgb(17 17 17 / 0.12);
+  }
+
+  .dark ::selection {
+    background: rgb(250 250 249 / 0.18);
+  }
+}
+
+@layer utilities {
+  .scrollbar-quiet {
+    scrollbar-color: rgb(168 162 158 / 0.55) transparent;
+    scrollbar-width: thin;
+  }
+
+  .scrollbar-quiet::-webkit-scrollbar {
+    height: 8px;
+    width: 8px;
+  }
+
+  .scrollbar-quiet::-webkit-scrollbar-thumb {
+    background: rgb(168 162 158 / 0.45);
+    border-radius: 999px;
+  }
+
+  .scrollbar-quiet::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
