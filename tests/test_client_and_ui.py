@@ -13,6 +13,18 @@ from sav.server import create_app
 from sav.ui import PLAYGROUND_HTML
 
 
+def test_sav_client_reexported_from_package() -> None:
+    import sav
+    import sav.client
+
+    assert sav.SavClient is sav.client.SavClient
+    client = sav.SavClient()
+    try:
+        assert client.model == "sav-0.8b"
+    finally:
+        client.close()
+
+
 def test_client_methods_against_real_fastapi_app() -> None:
     api = TestClient(create_app(MockDecisionEngine()))
     client = SavClient(client=api)

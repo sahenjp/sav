@@ -3,15 +3,68 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# ---- Fast model (System-1): Sav-0.8B v2 Q8_0 ----
-FAST_GGUF_PATH="${FAST_GGUF_PATH:-$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-q8_0.gguf}"
-if [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
-  if [[ -d "$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged" ]]; then
-    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
-  elif [[ -d "$ROOT_DIR/var/models/sav-0.8b-v2/merged" ]]; then
-    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2/merged"
+# ---- Fast model (System-1): Sav-0.8B Q8_0 ----
+# GGUF and tokenizer are resolved as a PAIR so a partially downloaded Sav-0.8B
+# GGUF is never silently served with a legacy tokenizer directory.
+CLEAN_GGUF_Q8_PATH="$ROOT_DIR/var/gguf/sav-0.8b-q8_0.gguf"
+CLEAN_GGUF_Q4KM_PATH="$ROOT_DIR/var/gguf/sav-0.8b-q4_k_m.gguf"
+CLEAN_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b/merged"
+V2_GGUF_PATH="$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-q8_0.gguf"
+V2_WISE_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
+V2_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2/merged"
+V1_GGUF_PATH="$ROOT_DIR/var/gguf_v1/sav-0.8b-v1-q8_0.gguf"
+V1_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v1/merged"
+
+infer_fast_tokenizer_dir() {
+  # infer_fast_tokenizer_dir <gguf path>: matching tokenizer dir for the GGUF.
+  local path_lower
+  path_lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$path_lower" == *sav-0.8b-v2* ]]; then
+    if [[ -d "$V2_WISE_TOKENIZER_DIR" ]]; then
+      printf '%s\n' "$V2_WISE_TOKENIZER_DIR"
+    else
+      printf '%s\n' "$V2_TOKENIZER_DIR"
+    fi
+  elif [[ "$path_lower" == *sav-0.8b-v1* ]]; then
+    printf '%s\n' "$V1_TOKENIZER_DIR"
   else
-    FAST_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v1/merged"
+    printf '%s\n' "$CLEAN_TOKENIZER_DIR"
+  fi
+}
+
+if [[ -z "${FAST_GGUF_PATH:-}" && -z "${FAST_TOKENIZER_DIR:-}" ]]; then
+  if [[ -f "$CLEAN_GGUF_Q8_PATH" && -d "$CLEAN_TOKENIZER_DIR" ]]; then
+    FAST_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
+    FAST_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
+  elif [[ -f "$CLEAN_GGUF_Q4KM_PATH" && -d "$CLEAN_TOKENIZER_DIR" ]]; then
+    FAST_GGUF_PATH="$CLEAN_GGUF_Q4KM_PATH"
+    FAST_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
+  elif [[ -f "$V2_GGUF_PATH" && -d "$V2_WISE_TOKENIZER_DIR" ]]; then
+    FAST_GGUF_PATH="$V2_GGUF_PATH"
+    FAST_TOKENIZER_DIR="$V2_WISE_TOKENIZER_DIR"
+  elif [[ -f "$V2_GGUF_PATH" && -d "$V2_TOKENIZER_DIR" ]]; then
+    FAST_GGUF_PATH="$V2_GGUF_PATH"
+    FAST_TOKENIZER_DIR="$V2_TOKENIZER_DIR"
+  elif [[ -f "$V1_GGUF_PATH" && -d "$V1_TOKENIZER_DIR" ]]; then
+    FAST_GGUF_PATH="$V1_GGUF_PATH"
+    FAST_TOKENIZER_DIR="$V1_TOKENIZER_DIR"
+  else
+    # No complete pair exists: point at the clean paths so the missing-file
+    # error names the clean download instead of mixing model generations.
+    FAST_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
+    FAST_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
+  fi
+elif [[ -z "${FAST_TOKENIZER_DIR:-}" ]]; then
+  # Explicit GGUF: infer the matching tokenizer directory from the path.
+  FAST_TOKENIZER_DIR="$(infer_fast_tokenizer_dir "$FAST_GGUF_PATH")"
+elif [[ -z "${FAST_GGUF_PATH:-}" ]]; then
+  # Explicit tokenizer: prefer the clean GGUF, then the legacy v2 artifact.
+  if [[ -f "$CLEAN_GGUF_Q8_PATH" ]]; then
+    FAST_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
+  elif [[ -f "$V2_GGUF_PATH" ]]; then
+    FAST_GGUF_PATH="$V2_GGUF_PATH"
+  else
+    FAST_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
   fi
 fi
 
@@ -26,7 +79,7 @@ elif [[ ! -x "$SAV_ENV" ]]; then
   SAV_ENV=""
 fi
 
-# ---- Heavy model (System-2): Sav-4B v3 preferred, v2/v1/Sav-2B fallback ----
+# ---- Heavy model (System-2): Sav-4B preferred, legacy/Sav-2B fallback ----
 # Sav-4B Q8_0 is the most accurate local heavy artifact. Q5_K_M is next in the
 # default order because it keeps 81.82% JevBench accuracy in a 3.0 GB artifact.
 heavy_gguf_custom=0
@@ -35,6 +88,10 @@ if [[ -n "${HEAVY_GGUF_PATH+x}" ]]; then
 fi
 if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
   heavy_candidates=(
+    "$ROOT_DIR/var/gguf/sav-4b-q8_0.gguf"
+    "$ROOT_DIR/var/gguf/sav-4b-q6_k.gguf"
+    "$ROOT_DIR/var/gguf/sav-4b-q5_k_m.gguf"
+    "$ROOT_DIR/var/gguf/sav-4b-q4_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q8_0.gguf"
     "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q5_k_m.gguf"
     "$ROOT_DIR/var/gguf_4b_v3/sav-4b-v3-q6_k.gguf"
@@ -74,7 +131,7 @@ if [[ -z "${HEAVY_GGUF_PATH+x}" ]]; then
     if [[ "${#existing_heavy_candidates[@]}" -gt 0 ]]; then
       HEAVY_GGUF_PATH="${existing_heavy_candidates[0]}"
     else
-      HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf_4b/sav-4b-q8_0.gguf"
+      HEAVY_GGUF_PATH="$ROOT_DIR/var/gguf/sav-4b-q8_0.gguf"
     fi
   fi
 fi
@@ -90,12 +147,12 @@ infer_heavy_tokenizer_dir() {
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
   elif [[ "$path_lower" == *sav-2b* ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
+  elif [[ -d "$ROOT_DIR/var/models/sav-4b/merged" ]]; then
+    printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
   elif [[ -d "$ROOT_DIR/var/models/sav-4b-v3/merged" ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v3/merged"
   elif [[ -d "$ROOT_DIR/var/models/sav-4b-v2/merged" ]]; then
     printf '%s\n' "$ROOT_DIR/var/models/sav-4b-v2/merged"
-  elif [[ -d "$ROOT_DIR/var/models/sav-4b/merged" ]]; then
-    printf '%s\n' "$ROOT_DIR/var/models/sav-4b/merged"
   else
     printf '%s\n' "$ROOT_DIR/var/models/sav-2b/merged"
   fi

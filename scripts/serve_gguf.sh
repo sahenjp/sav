@@ -2,17 +2,29 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CLEAN_GGUF_Q8_PATH="$ROOT_DIR/var/gguf/sav-0.8b-q8_0.gguf"
+CLEAN_GGUF_Q4KM_PATH="$ROOT_DIR/var/gguf/sav-0.8b-q4_k_m.gguf"
+CLEAN_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b/merged"
 V2_GGUF_PATH="$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-q8_0.gguf"
 V2_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
 V1_GGUF_PATH="$ROOT_DIR/var/gguf_v1/sav-0.8b-v1-q8_0.gguf"
 V1_TOKENIZER_DIR="$ROOT_DIR/var/models/sav-0.8b-v1/merged"
 
-if [[ -f "$V2_GGUF_PATH" && -d "$V2_TOKENIZER_DIR" ]]; then
+if [[ -f "$CLEAN_GGUF_Q8_PATH" && -d "$CLEAN_TOKENIZER_DIR" ]]; then
+  DEFAULT_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
+  DEFAULT_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
+elif [[ -f "$CLEAN_GGUF_Q4KM_PATH" && -d "$CLEAN_TOKENIZER_DIR" ]]; then
+  DEFAULT_GGUF_PATH="$CLEAN_GGUF_Q4KM_PATH"
+  DEFAULT_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
+elif [[ -f "$V2_GGUF_PATH" && -d "$V2_TOKENIZER_DIR" ]]; then
   DEFAULT_GGUF_PATH="$V2_GGUF_PATH"
   DEFAULT_TOKENIZER_DIR="$V2_TOKENIZER_DIR"
-else
+elif [[ -f "$V1_GGUF_PATH" && -d "$V1_TOKENIZER_DIR" ]]; then
   DEFAULT_GGUF_PATH="$V1_GGUF_PATH"
   DEFAULT_TOKENIZER_DIR="$V1_TOKENIZER_DIR"
+else
+  DEFAULT_GGUF_PATH="$CLEAN_GGUF_Q8_PATH"
+  DEFAULT_TOKENIZER_DIR="$CLEAN_TOKENIZER_DIR"
 fi
 
 GGUF_PATH="$DEFAULT_GGUF_PATH"

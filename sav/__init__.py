@@ -1,5 +1,6 @@
 """Sav: Local System One decision model API (/v1/systemone)."""
 
+from .client import SavClient
 from .schema import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -17,6 +18,7 @@ __all__ = [
     "ChoiceQuestion",
     "NoulAnswer",
     "NoulQuestion",
+    "SavClient",
     "ScoreAnswer",
     "ScoreQuestion",
     "SystemOneRequest",

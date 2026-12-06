@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sav"
 version = "0.1.0"
-description = "Sav: Ultra-fast local System-1/2 decision models (/v1/systemone: Noul, Choice, Score) based on Qwen3.5 (0.8B / 2B / 4B)"
+description = "Sav: Ultra-fast local System-1/2 decision models (/v1/systemone: Noul, Choice, Score) based on Qwen3.5 (0.8B / 4B)"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [

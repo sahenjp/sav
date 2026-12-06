@@ -19,7 +19,7 @@ class SavClient:
         self,
         base_url: str = "http://127.0.0.1:8000",
         *,
-        model: str = "sav-0.8b-v2",
+        model: str = "sav-0.8b",
         timeout: float = 30.0,
         client: httpx.Client | None = None,
     ) -> None:

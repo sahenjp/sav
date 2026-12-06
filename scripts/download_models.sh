@@ -12,8 +12,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-DEFAULT_REPO_4B="sahenjp/Sav-4B-v2"
-DEFAULT_REPO_08B="sahenjp/Sav-0.8B-v2"
+DEFAULT_REPO_4B="sahenjp/Sav-4B"
+DEFAULT_REPO_08B="sahenjp/Sav-0.8B"
 HF_BASE="${SAV_HF_BASE:-https://huggingface.co}"
 
 MODEL="cascade"
@@ -34,14 +34,14 @@ trap cleanup_auth_cfg EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Approximate Sav-4B v2 GGUF artifact sizes in MiB.
+# Approximate Sav-4B GGUF artifact sizes in MiB.
 Q4_K_M_MB=2686
 Q5_K_M_MB=3031
 Q6_K_MB=3398
 Q8_0_MB=4397
 # VRAM headroom kept free for KV caches plus the llama.cpp / CUDA runtime.
 RUNTIME_RESERVE_MB=1900
-# cascade / all presets must also hold the Sav-0.8B v2 q8_0 fast model.
+# cascade / all presets must also hold the Sav-0.8B q8_0 fast model.
 FAST_08B_Q8_MB=775
 
 usage() {
@@ -55,12 +55,13 @@ scripts/serve_cascade.sh can serve them.
 Options:
   --model <m>      Which model to download: 0.8b | 4b | cascade | all
                    (default: cascade; cascade/all fetch 0.8b + 4b)
-  --quant <q>     GGUF quantization: auto | q8_0 | q6_k | q5_k_m | q4_k_m
-                   (default: auto)
-  --repo-4b <id>   Hugging Face repo id for Sav-4B v2
-                   (default: env SAV_HF_REPO_4B or sahenjp/Sav-4B-v2)
-  --repo-08b <id>  Hugging Face repo id for Sav-0.8B v2
-                   (default: env SAV_HF_REPO_08B or sahenjp/Sav-0.8B-v2)
+  --quant <q>     GGUF quantization (default: auto):
+                   4b / cascade / all: auto | q8_0 | q6_k | q5_k_m | q4_k_m
+                   0.8b:               auto | q8_0 | q4_k_m
+  --repo-4b <id>   Hugging Face repo id for Sav-4B
+                   (default: env SAV_HF_REPO_4B or sahenjp/Sav-4B)
+  --repo-08b <id>  Hugging Face repo id for Sav-0.8B
+                   (default: env SAV_HF_REPO_08B or sahenjp/Sav-0.8B)
   --revision <rev> Hugging Face revision (branch/tag), default: main
   --dry-run        Print resolved target files and download URLs without
                    touching the network
@@ -83,10 +84,10 @@ Environment:
                                     detection (default: .venv/bin/sav-env or PATH)
 
 Files land in:
-  var/gguf_v2/sav-0.8b-v2-<quant>.gguf
-  var/models/sav-0.8b-v2-wise/merged/{tokenizer.json,tokenizer_config.json,chat_template.jinja,calibration.json}
-  var/gguf_4b_v2/sav-4b-v2-<quant>.gguf
-  var/models/sav-4b-v2/merged/{tokenizer.json,tokenizer_config.json,vocab.json,merges.txt,chat_template.jinja,calibration.json}
+  var/gguf/sav-0.8b-<quant>.gguf
+  var/models/sav-0.8b/merged/{tokenizer.json,tokenizer_config.json,chat_template.jinja,calibration.json}
+  var/gguf/sav-4b-<quant>.gguf
+  var/models/sav-4b/merged/{tokenizer.json,tokenizer_config.json,vocab.json,merges.txt,chat_template.jinja,calibration.json}
 EOF
 }
 
@@ -177,6 +178,13 @@ case "$QUANT" in
   auto|q8_0|q6_k|q5_k_m|q4_k_m) ;;
   *) usage_error "--quant must be one of: auto, q8_0, q6_k, q5_k_m, q4_k_m (got: $QUANT)" ;;
 esac
+# sahenjp/Sav-0.8B publishes only q8_0 and q4_k_m artifacts.
+if [[ "$MODEL" == "0.8b" ]]; then
+  case "$QUANT" in
+    auto|q8_0|q4_k_m) ;;
+    *) usage_error "Sav-0.8B only supports --quant auto, q8_0, or q4_k_m (got: $QUANT)" ;;
+  esac
+fi
 
 WANT_08B=0
 WANT_4B=0
@@ -317,12 +325,12 @@ echo "  model: $MODEL  revision: $REVISION  quant: $QUANT (0.8b: $QUANT_08B, 4b:
 
 if [[ "$WANT_08B" -eq 1 ]]; then
   echo
-  echo "== Sav-0.8B v2 (repo: $REPO_08B) =="
+  echo "== Sav-0.8B (repo: $REPO_08B) =="
   download_file \
-    "$HF_BASE/$REPO_08B/resolve/$REVISION/gguf/sav-0.8b-v2-${QUANT_08B}.gguf" \
-    "$ROOT_DIR/var/gguf_v2/sav-0.8b-v2-${QUANT_08B}.gguf" \
+    "$HF_BASE/$REPO_08B/resolve/$REVISION/gguf/sav-0.8b-${QUANT_08B}.gguf" \
+    "$ROOT_DIR/var/gguf/sav-0.8b-${QUANT_08B}.gguf" \
     "$REPO_08B"
-  local_dir="$ROOT_DIR/var/models/sav-0.8b-v2-wise/merged"
+  local_dir="$ROOT_DIR/var/models/sav-0.8b/merged"
   for f in "${TOKENIZER_08B_FILES[@]}"; do
     download_file "$HF_BASE/$REPO_08B/resolve/$REVISION/merged/$f" "$local_dir/$f" "$REPO_08B"
   done
@@ -330,12 +338,12 @@ fi
 
 if [[ "$WANT_4B" -eq 1 ]]; then
   echo
-  echo "== Sav-4B v2 (repo: $REPO_4B) =="
+  echo "== Sav-4B (repo: $REPO_4B) =="
   download_file \
-    "$HF_BASE/$REPO_4B/resolve/$REVISION/gguf/sav-4b-v2-${QUANT_4B}.gguf" \
-    "$ROOT_DIR/var/gguf_4b_v2/sav-4b-v2-${QUANT_4B}.gguf" \
+    "$HF_BASE/$REPO_4B/resolve/$REVISION/gguf/sav-4b-${QUANT_4B}.gguf" \
+    "$ROOT_DIR/var/gguf/sav-4b-${QUANT_4B}.gguf" \
     "$REPO_4B"
-  local_dir="$ROOT_DIR/var/models/sav-4b-v2/merged"
+  local_dir="$ROOT_DIR/var/models/sav-4b/merged"
   for f in "${TOKENIZER_4B_FILES[@]}"; do
     download_file "$HF_BASE/$REPO_4B/resolve/$REVISION/merged/$f" "$local_dir/$f" "$REPO_4B"
   done

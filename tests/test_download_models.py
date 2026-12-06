@@ -12,13 +12,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "download_models.sh"
 
 DEFAULT_HF_BASE = "https://huggingface.co"
-REPO_4B = "sahenjp/Sav-4B-v2"
-REPO_08B = "sahenjp/Sav-0.8B-v2"
+REPO_4B = "sahenjp/Sav-4B"
+REPO_08B = "sahenjp/Sav-0.8B"
 
-GGUF_08B = "var/gguf_v2/sav-0.8b-v2-q8_0.gguf"
-GGUF_4B = "var/gguf_4b_v2/sav-4b-v2-{quant}.gguf"
-MERGED_08B = "var/models/sav-0.8b-v2-wise/merged"
-MERGED_4B = "var/models/sav-4b-v2/merged"
+GGUF_08B = "var/gguf/sav-0.8b-q8_0.gguf"
+GGUF_4B = "var/gguf/sav-4b-{quant}.gguf"
+MERGED_08B = "var/models/sav-0.8b/merged"
+MERGED_4B = "var/models/sav-4b/merged"
 
 TOKENIZER_08B_FILES = (
     "tokenizer.json",
@@ -79,7 +79,7 @@ def run_script(
 def assert_gguf_url(result: subprocess.CompletedProcess[str], repo: str, quant: str) -> None:
     assert result.returncode == 0, result.stderr
     assert (
-        f"{DEFAULT_HF_BASE}/{repo}/resolve/main/gguf/sav-4b-v2-{quant}.gguf" in result.stdout
+        f"{DEFAULT_HF_BASE}/{repo}/resolve/main/gguf/sav-4b-{quant}.gguf" in result.stdout
     ), result.stdout
 
 
@@ -110,7 +110,7 @@ def test_dry_run_model_4b(tmp_path):
 def test_dry_run_model_08b(tmp_path):
     result = run_script(["--dry-run", "--model", "0.8b"], tmp_path)
     assert result.returncode == 0, result.stderr
-    assert f"{DEFAULT_HF_BASE}/{REPO_08B}/resolve/main/gguf/sav-0.8b-v2-q8_0.gguf" in result.stdout
+    assert f"{DEFAULT_HF_BASE}/{REPO_08B}/resolve/main/gguf/sav-0.8b-q8_0.gguf" in result.stdout
     assert GGUF_08B in result.stdout
     for name in TOKENIZER_08B_FILES:
         assert f"resolve/main/merged/{name}" in result.stdout
@@ -129,7 +129,7 @@ def test_dry_run_cascade(tmp_path):
         sav_env_json='{"vram_free_mb": 24000}',
     )
     assert result.returncode == 0, result.stderr
-    assert f"{DEFAULT_HF_BASE}/{REPO_08B}/resolve/main/gguf/sav-0.8b-v2-q8_0.gguf" in result.stdout
+    assert f"{DEFAULT_HF_BASE}/{REPO_08B}/resolve/main/gguf/sav-0.8b-q8_0.gguf" in result.stdout
     assert_gguf_url(result, REPO_4B, "q8_0")
     assert GGUF_08B in result.stdout
     assert GGUF_4B.format(quant="q8_0") in result.stdout
@@ -147,14 +147,35 @@ def test_dry_run_cascade_explicit_quant(tmp_path):
     # The explicit quant applies to the 4b heavy model; the fast model stays q8_0.
     assert GGUF_4B.format(quant="q4_k_m") in result.stdout
     assert GGUF_08B in result.stdout
-    assert "sav-0.8b-v2-q4_k_m" not in result.stdout
+    assert "sav-0.8b-q4_k_m" not in result.stdout
 
 
 def test_dry_run_standalone_08b_explicit_quant(tmp_path):
     result = run_script(["--dry-run", "--model", "0.8b", "--quant", "q4_k_m"], tmp_path)
     assert result.returncode == 0, result.stderr
-    assert "var/gguf_v2/sav-0.8b-v2-q4_k_m.gguf" in result.stdout
-    assert "sav-0.8b-v2-q8_0.gguf" not in result.stdout
+    assert "var/gguf/sav-0.8b-q4_k_m.gguf" in result.stdout
+    assert "sav-0.8b-q8_0.gguf" not in result.stdout
+
+
+@pytest.mark.parametrize("quant", ["q6_k", "q5_k_m"])
+def test_model_08b_rejects_unsupported_quants(tmp_path, quant):
+    # Sav-0.8B publishes only q8_0 and q4_k_m artifacts.
+    result = run_script(["--model", "0.8b", "--quant", quant], tmp_path)
+    assert result.returncode != 0
+    assert (
+        f"Sav-0.8B only supports --quant auto, q8_0, or q4_k_m (got: {quant})"
+        in result.stderr
+    )
+
+
+@pytest.mark.parametrize("quant", ["q6_k", "q5_k_m"])
+def test_model_cascade_allows_all_quants_for_4b(tmp_path, quant):
+    # cascade/all keep the 0.8b fast model at q8_0, so q6_k/q5_k_m remain
+    # valid for the 4b heavy model.
+    result = run_script(["--dry-run", "--model", "cascade", "--quant", quant], tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert GGUF_4B.format(quant=quant) in result.stdout
+    assert GGUF_08B in result.stdout
 
 
 def test_dry_run_custom_repos(tmp_path):
@@ -173,10 +194,10 @@ def test_dry_run_custom_repos(tmp_path):
         tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    assert f"{DEFAULT_HF_BASE}/custom/org-sav-4b/resolve/main/gguf/sav-4b-v2-q6_k.gguf" in (
+    assert f"{DEFAULT_HF_BASE}/custom/org-sav-4b/resolve/main/gguf/sav-4b-q6_k.gguf" in (
         result.stdout
     )
-    assert f"{DEFAULT_HF_BASE}/custom/org-sav-08b/resolve/main/gguf/sav-0.8b-v2-q8_0.gguf" in (
+    assert f"{DEFAULT_HF_BASE}/custom/org-sav-08b/resolve/main/gguf/sav-0.8b-q8_0.gguf" in (
         result.stdout
     )
     assert REPO_4B not in result.stdout
@@ -185,11 +206,11 @@ def test_dry_run_custom_repos(tmp_path):
 
 def test_dry_run_custom_revision_and_env_base(tmp_path):
     result = run_script(
-        ["--dry-run", "--model", "4b", "--revision", "v2-release", "--quant", "q8_0"],
+        ["--dry-run", "--model", "4b", "--revision", "v1.0", "--quant", "q8_0"],
         tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    assert f"{REPO_4B}/resolve/v2-release/gguf/sav-4b-v2-q8_0.gguf" in result.stdout
+    assert f"{REPO_4B}/resolve/v1.0/gguf/sav-4b-q8_0.gguf" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -210,7 +231,7 @@ def test_vram_auto_quant_4b(tmp_path, vram_json, expected_quant):
     assert result.returncode == 0, result.stderr
     assert GGUF_4B.format(quant=expected_quant) in result.stdout, result.stdout
     # Exactly one 4b GGUF target is resolved.
-    gguf_lines = [line for line in result.stdout.splitlines() if "sav-4b-v2-" in line]
+    gguf_lines = [line for line in result.stdout.splitlines() if "sav-4b-" in line]
     gguf_targets = {line.split("-> ", 1)[1] for line in gguf_lines if "-> " in line}
     assert len(gguf_targets) == 1
 
@@ -246,7 +267,7 @@ def test_vram_auto_08b_ignores_vram(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert GGUF_08B in result.stdout
-    assert "sav-0.8b-v2-q4_k_m" not in result.stdout
+    assert "sav-0.8b-q4_k_m" not in result.stdout
 
 
 @pytest.mark.parametrize(
