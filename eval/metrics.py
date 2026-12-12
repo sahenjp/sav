@@ -37,7 +37,7 @@ def expected_calibration_error(
             raise ValueError("probs and labels must contain the same number of rows")
         confidence = probabilities.max(axis=1)
         predictions = probabilities.argmax(axis=1)
-        correct = predictions == y.astype(np.int64)
+        correct = predictions == _class_indices(y, probabilities.shape[1])
     else:
         raise ValueError("probs must have shape [N], [N, 1], or [N, K]")
 
@@ -70,8 +70,22 @@ def brier_score(probs: np.ndarray, labels: np.ndarray) -> float:
     if probabilities.shape[0] != y.shape[0]:
         raise ValueError("probs and labels must contain the same number of rows")
     targets = np.zeros_like(probabilities)
-    targets[np.arange(y.shape[0]), y.astype(np.int64)] = 1.0
+    targets[np.arange(y.shape[0]), _class_indices(y, probabilities.shape[1])] = 1.0
     return float(np.mean(np.sum((probabilities - targets) ** 2, axis=1)))
+
+
+def _class_indices(labels: np.ndarray, n_classes: int) -> np.ndarray:
+    """Reject lossy integer casts and negative indexing before scoring."""
+    indices = np.empty(labels.size, dtype=np.int64)
+    for i, value in enumerate(labels):
+        if isinstance(value, str):
+            value = int(value)
+        if not isinstance(value, (bool, np.bool_, int, float, np.integer, np.floating)):
+            raise ValueError("class labels must be integer indices")
+        if not 0 <= value < n_classes or value != int(value):
+            raise ValueError(f"class labels must be integers in [0, {n_classes})")
+        indices[i] = int(value)
+    return indices
 
 
 def _binary_labels(labels: np.ndarray) -> np.ndarray:
@@ -79,6 +93,8 @@ def _binary_labels(labels: np.ndarray) -> np.ndarray:
     normalized: list[int] = []
     for value in raw:
         if isinstance(value, (bool, np.bool_, int, float, np.integer, np.floating)):
+            if value not in (0, 1):
+                raise ValueError("binary labels must be 0/1")
             normalized.append(int(value))
         elif isinstance(value, str):
             lowered = value.strip().lower()
